@@ -24,12 +24,11 @@ Bash 只是传输通道。每次只发一条命令，参数是一个用单引号
 | `search` | 按字面搜索；用 `searchId` + `nextOffset` 继续读，直到 `hasMore` 为 false |
 | `write` / `edit` | 需要当前 sha256 作为 `expectedHash`（新文件用 `absent`）；`edit` 只替换唯一且完全匹配的一处 |
 | `run` | PowerShell 7 的 `script`，或 `executable` + `args`；`requestId` 不能重复；可选 `workingDirectory`、`waitMs`（≤ 30000）、`artifacts` |
-| `job` / `jobs` | `status`、`cancel`，或按字节偏移分页读 `output`；读输出，不要重跑命令 |
+| `job` / `jobs` | `status`、`cancel`，或按字节偏移分页读 `output`；读输出，不要重跑命令。中断且锁未释放时可用 `reclaim`；已启动的任务只有在用户确认整个命令进程树都已退出后才能提供 `confirmedNoDescendants: true`。 |
 | `media` | 把图片/PDF（≤ 5 MiB）传过来给原生 Read；视频只返回路径和大小。向用户展示、引用或嵌入图片/文件链接时，始终使用原始 Windows 路径（`source`），不要输出 `.bridge-media` 远端缓存路径 |
 | `artifact` | 核对生成的文件，返回可放进回答的 Markdown |
 | `capability` | 读取本机 Skill/命令/Agent 定义（`skill:name`）及其附带文件 |
 | `isolation` | 用户明确同意并行改代码时使用 Git worktree；`apply` 只做快进合并 |
-| `agent` | 必填 `argv` 字符串数组，传官方 CodexHost CLI 参数（`harness`、`delegate`、`thread`）；例如 `{"action":"agent","argv":["thread","list"]}`。帮助需显式传 `["--help"]` |
 | `info` / `status` / `context` | 项目、规则、权限模式、兼容情况和任务状态 |
 
 ## 重要规则
@@ -37,11 +36,8 @@ Bash 只是传输通道。每次只发一条命令，参数是一个用单引号
 - 项目规则（`CLAUDE.md`、`AGENTS.md`、`.claude/rules`）在每轮开始时提供；更深层目录的规则在第一次碰到该目录时提供。遇到新规则的写入会被拒绝一次，好让你先读规则。
 - `requestId` 是幂等的。命令启动结果不确定时，先用同一个编号查询；用同一个编号重新提交也安全，不会重复执行。绝不要换新编号重试，也不要重做。
 - 命令执行完不等于成功：要看 `exitCode` 和实际输出。
-- 同一项目的写入和命令共用一把写锁。委派出去的 Agent 会一直占着，直到你读取或等待它的结果。
-- 给当前项目持有写锁的同一个子线程追加指令，使用 `argv` 中的 `thread send <thread> --message <text> --steer true`，沿用原写入所有权。`--steer true` 与 `--interrupt` 互斥。
-- 读取会话优先用 `--format compact`，内容简短。`delegate start`、`thread send/read/wait` 需要读出任务身份和终态，若指定 `text` 会改用完整 JSON；其他命令的 `text` 输出放在 `text` 字段。CLI 失败会返回错误。
-- 每个 action 仅接受定义中的字段。字段、类型或必填项错误会返回 `INVALID_ARGUMENT` 和允许字段。`agent` 的 CLI 数组字段是 `argv`。
-- 只有用户要求时才委派，指定明确的 harness，用它的默认设置。读取会话不是委派，只读取时要说清楚。
+- 同一项目的写入和命令共用一把写锁。
+- 每个 action 仅接受定义中的字段。字段、类型或必填项错误会返回 `INVALID_ARGUMENT` 和允许字段。
 - 计划模式下，写入、运行程序和委派都会被拒绝。
 - Skill 里的脚本用 `run` 在 Windows 上执行；不要在 VPS 上执行 `!` 替换。Skill 需要的工具这里没有时，直接说明缺什么。
 - 工具和处理方法由你选择（例如视频用 ffmpeg），桥接只负责传输。
@@ -57,4 +53,4 @@ Bash 只是传输通道。每次只发一条命令，参数是一个用单引号
 
 ## MCP
 
-`tavily` 直接联网搜索。`playwright` 控制 Windows 上一个独立的 Chrome：它的 localhost 是 Windows，没有用户的任何登录状态，文件在 `.claude-vps/browser` 下。用完关掉浏览器。在 T3 Code 会话启用 T3 MCP 透传时，T3 原生工具会以 `mcp__t3-code__<工具名>` 暴露，请直接调用对应 MCP 工具，不要走 shell 的 `acp-mcp-call` 回退。某个 MCP 服务出错时，只报告这个服务的错误。
+使用会话实际提供的 MCP 工具；某个 MCP 服务出错时，只报告这个服务的错误。

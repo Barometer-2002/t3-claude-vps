@@ -11,6 +11,11 @@ import { inspectBridge } from './bridge-installation.mjs';
 import { evaluateLocalMcpToolCall, parseT3McpPolicy, resolveLocalMcpTool } from './mcp-policy.mjs';
 import { createWorkspaceStreamPresenter, parseApprovedWorkspaceCommand } from './stream-presenter.mjs';
 export { parseApprovedWorkspaceCommand };
+export function standaloneClient(env = process.env, {t3Mcp = false} = {}) {
+  if (env.CLAUDE_VPS_ACP === '1') return 'acp';
+  if (env.CLAUDE_VPS_CLIENT === 't3' || env.T3CODE_THREAD_ID || t3Mcp) return 't3';
+  return 'unknown';
+}
 
 const shimDir = path.dirname(fileURLToPath(import.meta.url));
 const versionCachePath = path.join(shimDir, 'vps-version-cache.json');
@@ -1183,6 +1188,8 @@ export async function enrichUserMessage(msg, { info, sessionId, workspace, envMo
     const capArgs = capInvoke[3] ?? '';
     try {
       const environment = await envMod.projectEnvironment(info.cwd);
+      const invalid = (environment.invalidCapabilities ?? []).find(c => (prefix === '$' ? c.id.startsWith('skill:') : /^(skill|command):/.test(c.id)) && c.name.toLowerCase() === capName);
+      if (invalid) throw Object.assign(new Error(`${invalid.path}: invalid YAML metadata; fix this capability before invoking it.`), {code:'CAPABILITY_INVALID'});
       const item = (environment.capabilities ?? []).find(
         c => (prefix === '$' ? c.kind === 'skill' : ['skill', 'command'].includes(c.kind))
           && typeof c.name === 'string'
@@ -1202,7 +1209,8 @@ export async function enrichUserMessage(msg, { info, sessionId, workspace, envMo
           );
         }
       }
-    } catch {
+    } catch (error) {
+      if (error?.code === 'CAPABILITY_INVALID') throw error;
       // Fall back to sending the original prompt unmodified.
     }
   }
@@ -1466,7 +1474,9 @@ async function main() {
   const sessionId = randomUUID();
   const t3Policy = parseT3McpPolicy(process.env);
   const trustedServers = parseTrustedMcpServers(process.env, config);
-  const agentAvailable = Boolean(process.env.CODEXHOST_RUNTIME_ENDPOINT && process.env.CODEXHOST_RUNTIME_TOKEN);
+  // This shim serves standalone clients; the CodexHost adapter owns its own
+  // bridge and cannot be inferred from inherited environment variables.
+  const agentAvailable = false;
   let info = null;
   let projectContext = '';
   let currentPermissionMode = parsed.initialPermissionMode || 'default';
@@ -1567,6 +1577,7 @@ async function main() {
     extraSettings: parsed.extraSettings,
     projectContext,
     t3Mcp: Boolean(info && localMcpHub.has('t3-code')),
+    client: standaloneClient(process.env, {t3Mcp: Boolean(info && localMcpHub.has('t3-code'))}),
     localMcpServers: info ? localMcpHub.names() : [],
     sdkMcpServers: info ? localMcpHub.sdkNames() : [],
     addedDirs: parsed.addedDirs,
@@ -2031,7 +2042,8 @@ async function main() {
             }
           } catch (err) {
             const codeLabel = err?.code || 'HOOK_BLOCKED';
-            const reasonText = `本地 Hook 阻止了本次提交（${codeLabel}）：${err?.message ?? 'Blocked by local workspace hook'}。消息未发送至 VPS，你可以修改输入后继续对话。`;
+            const origin = codeLabel.startsWith('HOOK_') ? '本地 Hook 阻止了本次提交' : '本地环境准备失败';
+            const reasonText = `${origin}（${codeLabel}）：${err?.message ?? 'Local workspace preparation failed'}。消息未发送至 VPS，你可以修复问题后继续对话。`;
             process.stderr.write(`${reasonText}\n`);
             stdoutChain = stdoutChain.then(() => {
               const id = replySessionId();

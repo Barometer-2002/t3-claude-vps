@@ -22,7 +22,7 @@ const ingress = process.argv[2] === '--ssh-ingress'
 import {loadClaudeAdapter} from './adapter-loader.mjs';
 const {createHarnessAdapter,dependencyVersion,adapterSha256} = await loadClaudeAdapter();
 const {version:bridgeVersion}=JSON.parse(await readFile(path.join(bridgeRoot,'bridge-manifest.json'),'utf8'));
-const adapter = await createHarnessAdapter({ environment: { ...process.env, CODEXHOST_CLAUDE_COMMAND: path.join(bridgeRoot,'claude-windows') }, platform: 'linux', managedRemoteHost: false });
+const adapter = await createHarnessAdapter({ environment: { ...process.env, CLAUDE_VPS_CLIENT: 'codexhost', CODEXHOST_CLAUDE_COMMAND: path.join(bridgeRoot,'claude-windows') }, platform: 'linux', managedRemoteHost: false });
 const sessions = new Map();
 let streamClosing=false;
 const output=new JsonWriter(process.stdout,{onError:()=>void closeStream(2)});
@@ -273,6 +273,7 @@ async function request(method, params, signal) {
     if(binding.duplexTools)binding.toolEnvironment=toolBridge.register(binding);
     const knownSession=input.kind==='resume'?await claimNativeSession(input.nativeRef,binding,true):false;
     const result = await adapter.open({ ...input, ...(!input.permissionModeId&&environment.defaultMode?{permissionModeId:environment.defaultMode}:{}), cwd, environment: {
+      CLAUDE_VPS_CLIENT: 'codexhost',
       WINDOWS_PROJECT_CWD: verified.cwd,
       WINDOWS_PROJECT_ID: verified.projectId,
       WINDOWS_BRIDGE_SESSION: sessionId,

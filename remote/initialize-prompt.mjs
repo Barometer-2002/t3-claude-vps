@@ -2,6 +2,13 @@
 // CLI --append-system-prompt-file content instead of adding to it. Hosts such as T3 Code send their own
 // prompt through initialize, which would silently drop the bridge instructions (how to call
 // windows-workspace), so the relay merges them back into the initialize request.
+export function standaloneClientLabel(client) {
+  return client === 't3' ? 'T3 Code' : client === 'acp' ? 'ACP' : null;
+}
+export function standaloneBridgePrompt(instructions, client, projectContext = '') {
+  const label = standaloneClientLabel(client);
+  return [instructions.trim(), ...(label ? [`当前客户端：${label}。`] : []), ...(typeof projectContext === 'string' && projectContext.trim() ? [projectContext.trim()] : [])].filter(Boolean).join('\n\n');
+}
 export function mergeInitializeAppendPrompt(msg, { bridgePrompt = '', hostCliPrompt = '' } = {}) {
   if (msg?.type !== 'control_request' || msg.request?.subtype !== 'initialize') return msg;
   const hostPrompt = msg.request.appendSystemPrompt;

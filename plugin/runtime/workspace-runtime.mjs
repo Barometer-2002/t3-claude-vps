@@ -13,7 +13,7 @@ import { brokerRequest, ensureBroker } from './job-broker.mjs';
 import {deliveryOutcome} from './delivery-outcome.mjs';
 import {validateRequest} from './request-schema.mjs';
 import {executeAgentCli} from './agent-cli.mjs';
-import {acquireWriter,withWriter,withWriters,writerStatus} from './task-coordination.mjs';
+import {acquireWriter,withWriter,withWriters,writerStatus,reclaimJob} from './task-coordination.mjs';
 import {boundedLog} from './bounded-log.mjs';
 import {readJobOutput,jobOutputTail} from './job-output.mjs';
 import {searchWorkspace} from './workspace-search.mjs';
@@ -153,9 +153,9 @@ async function projectPath(info, value = '.') {
   }
   return target;
 }
-export async function bindSession(sessionId, info, parentThread, { enforceAskApprovals = false } = {}) {
+export async function bindSession(sessionId, info, parentThread, { enforceAskApprovals = false, agentAvailable } = {}) {
   clearSessionPolicyState(sessionId);
-  await atomic(path.join(state, 'sessions', safeId(sessionId) + '.json'), { ...info, sessionId, parentThread, attachments: [], ...(enforceAskApprovals ? { enforceAskApprovals: true } : {}) });
+  await atomic(path.join(state, 'sessions', safeId(sessionId) + '.json'), { ...info, sessionId, parentThread, attachments: [], ...(enforceAskApprovals ? { enforceAskApprovals: true } : {}), ...(typeof agentAvailable==='boolean'?{agentAvailable}:{}) });
 }
 export async function setTurn(sessionId, turnId) {
   const file = path.join(state, 'sessions', safeId(sessionId) + '.json');
@@ -481,9 +481,10 @@ export async function handle(request,{signal,batchApproved=false}={}){
     case 'artifact': data=await artifact(info,ctx,request.path);break;
     case 'run': data=await startJob(info,ctx,request,signal);break;
     case 'job': {
-      if(!['status','cancel','output'].includes(request.operation??'status'))fail('INVALID_JOB_OPERATION','Use status, cancel or output');
+      if(!['status','cancel','output','reclaim'].includes(request.operation??'status'))fail('INVALID_JOB_OPERATION','Use status, cancel, output or reclaim');
       const directory=path.join(state,'jobs',info.projectId,safeId(request.requestId));
       await fs.access(path.join(directory,'request.json')).catch(()=>fail('JOB_NOT_FOUND','No task with this request ID exists in this project'));
+      if(request.operation==='reclaim'){data=await reclaimJob(state,info.projectId,request.requestId,{confirmedNoDescendants:request.confirmedNoDescendants===true});break;}
       if(request.operation==='output'){const status=await jobStatus(directory,{includeLogs:false});data=await readJobOutput(directory,{...request,complete:['succeeded','failed','cancelled','interrupted'].includes(status.status)});break;}
       if(request.operation==='cancel')await fs.writeFile(path.join(directory,'cancel'),'cancel');
       const deadline=Date.now()+Math.min(30000,Math.max(0,Number(request.waitMs)||0));
