@@ -9,7 +9,7 @@ import { prepareWorkspace } from './workspace-map.mjs';
 import { createToolBridge } from './tool-bridge.mjs';
 import { BRIDGE_PROTOCOL } from './bridge-protocol.mjs';
 import { bridgeRoot, workspaceRoot, agentCommand } from './remote-config.mjs';
-import { mergeInitializeAppendPrompt } from './initialize-prompt.mjs';
+import { mergeInitializeAppendPrompt, standaloneBridgePrompt } from './initialize-prompt.mjs';
 
 const execFileAsync = promisify(execFile);
 const DEFAULT_TOOLS_LIST = ['Bash', 'Read', 'AskUserQuestion', 'WebSearch', 'WebFetch', 'TodoWrite', 'TaskCreate', 'TaskUpdate', 'TaskList', 'TaskGet', 'ExitPlanMode', 'EnterPlanMode', 'ToolSearch'];
@@ -204,6 +204,7 @@ async function startClaude(params) {
     zeroTools = false,
     requestedTools = null,
     agentAvailable = false,
+    client = 'unknown',
   } = params;
 
   const claudeCommand = (await readFile(path.join(bridgeRoot, 'claude-path'), 'utf8')).trim();
@@ -257,10 +258,7 @@ async function startClaude(params) {
     await writeAllowedMcpFile(allowedMcpServers);
 
     const bridgeInstructions = await readFile(path.join(bridgeRoot, 'bridge-instructions.md'), 'utf8');
-    const baseBridgeParts = [bridgeInstructions.trim()];
-    if (typeof projectContext === 'string' && projectContext.trim()) {
-      baseBridgeParts.push(projectContext.trim());
-    }
+    const baseBridgeParts = [standaloneBridgePrompt(bridgeInstructions,client,projectContext)];
     if (Array.isArray(addedDirs) && addedDirs.length > 0) {
       baseBridgeParts.push(
         `Additional directories requested by host (--add-dir): ${addedDirs.join(', ')}. Note: windows-workspace enforces the bound Windows project root (${localCwd}) as its filesystem boundary.`,

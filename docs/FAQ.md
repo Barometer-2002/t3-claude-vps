@@ -34,6 +34,10 @@ T3 Shim 把 `windows-workspace` 事件转换成客户端能呈现的工具卡片
 
 分支继承会话状态，共用同一 Windows 项目。需要文件隔离时手动创建 Git worktree。断线后用原 `requestId` 查状态，确认是否已执行再决定下一步。见 [连接中断说明](ARCHITECTURE.md#连接中断与恢复)。
 
+## 中断后的任务一直占着项目写锁怎么办？
+
+先用原 `requestId` 查询任务和输出，检查 Windows 上的 runner、命令子进程及其后代。确认命令进程树均已退出后，可执行 `windows-workspace '{"action":"job","requestId":"原任务ID","operation":"reclaim","confirmedNoDescendants":true}'`。回收还会检查心跳过期、runner 和子进程 PID 已不存在，以及任务和租约身份一致；无法确认时不会释放。已启动的任务会标为失败，执行结果仍可能未知，不要盲目重跑。租约目录改名保留以供排查。命令尚未启动的任务无需 `confirmedNoDescendants`。进程仍在运行时先确认它属于该任务并安全停止整棵进程树，再重试；无法确认时保留锁。
+
 ## 如何卸载？
 
 | 目标 | 命令 |

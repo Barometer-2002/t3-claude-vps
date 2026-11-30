@@ -36,15 +36,25 @@ function ruleLoader(home,rules){
   return rule;
 }
 export async function projectEnvironment(cwd,{home=os.homedir()}={}){
-  cwd=await fs.realpath(cwd);home=path.resolve(home);const user=path.join(home,'.claude'),rules=[],capabilities=new Map(),settings=[],warnings=[];
+  cwd=await fs.realpath(cwd);home=path.resolve(home);const user=path.join(home,'.claude'),rules=[],capabilities=new Map(),invalidCapabilities=new Map(),settings=[],warnings=[];
   const rule=ruleLoader(home,rules);
   async function config(file){const text=await textFile(file);if(text===null)return;const value=JSON.parse(text);if(!value||typeof value!=='object'||Array.isArray(value))error('INVALID_SETTINGS','Expected an object: '+file);settings.push({path:file,sha256:sha(text),value});}
   async function catalog(dir,kind){
     const entries=await fs.readdir(dir,{withFileTypes:true}).catch(e=>e.code==='ENOENT'?[]:Promise.reject(e));
     for(const entry of entries.sort((a,b)=>a.name.localeCompare(b.name))){let file;if(kind==='skill')file=path.join(dir,entry.name,'SKILL.md');else if(entry.name.endsWith('.md'))file=path.join(dir,entry.name);else continue;
       let text;try{text=await textFile(file);}catch(e){if(e.code==='ENOTDIR')continue;throw e;}if(text===null)continue;
-      const {meta}=frontmatter(text),name=typeof meta.name==='string'?meta.name:(kind==='skill'?entry.name:path.basename(entry.name,'.md'));
+      const fallbackName=kind==='skill'?entry.name:path.basename(entry.name,'.md');
+      let meta;
+      try{({meta}=frontmatter(text));}catch(e){
+        if(e.name!=='YAMLParseError'&&e.code!=='INVALID_FRONTMATTER')throw e;
+        const id=kind+':'+fallbackName;
+        capabilities.delete(id);invalidCapabilities.set(id,{id,name:fallbackName,path:file});
+        warnings.push({path:file,key:'frontmatter',reason:'Invalid capability YAML ('+(e.code??'INVALID_FRONTMATTER')+'); this capability was skipped. Fix its metadata before invoking it.'});
+        continue;
+      }
+      const name=typeof meta.name==='string'?meta.name:fallbackName;
       const actual=await fs.realpath(file),id=kind+':'+name;
+      invalidCapabilities.delete(id);
       capabilities.set(id,{id,kind,name,description:typeof meta.description==='string'?meta.description:'',path:actual,root:path.dirname(actual),sha256:sha(text),disableModelInvocation:meta['disable-model-invocation']===true,metadata:meta});
     }
   }
@@ -80,7 +90,7 @@ export async function projectEnvironment(cwd,{home=os.homedir()}={}){
     }
   }
   for(const c of capabilities.values())for(const key of ['allowed-tools','model','context','agent','hooks','memory','isolation','permissionMode','tools','disallowedTools'])if(c.metadata[key]!==undefined)warnings.push({path:c.path,key,blocking:key!=='model',reason:key==='model'?'The native model preference is not automatically applied by the bridge.':'This execution/permission option is not implemented; invocation stops rather than silently dropping it. Use explicit supported local execution/delegation.'});
-  const result={cwd,home,rules,capabilities:[...capabilities.values()],settings:settings.map(({path,sha256})=>({path,sha256})),permissions,hooks,unsupportedHooks,disableAllHooks,env,defaultMode,warnings};
+  const result={cwd,home,rules,capabilities:[...capabilities.values()],invalidCapabilities:[...invalidCapabilities.values()],settings:settings.map(({path,sha256})=>({path,sha256})),permissions,hooks,unsupportedHooks,disableAllHooks,env,defaultMode,warnings};
   result.fingerprint=sha(JSON.stringify({...result,env:Object.keys(env).sort()}));
   return result;
 }
@@ -105,6 +115,7 @@ export async function environmentContext(environment,{target='.',includeRules=tr
   const text=lines.join('\n');if(Buffer.byteLength(text)>1024*1024)error('CONTEXT_TOO_LARGE','Project context exceeds 1 MiB; reduce applicable rules');return text;
 }
 export async function capability(environment,id,relative){
+  const invalid=environment.invalidCapabilities?.find(c=>c.id===id);if(invalid)error('CAPABILITY_INVALID',invalid.path+': invalid YAML metadata; fix this capability before invoking it.');
   const item=environment.capabilities.find(c=>c.id===id);if(!item)error('CAPABILITY_NOT_FOUND','Unknown local capability: '+id);
   const unsupported=['allowed-tools','context','agent','hooks','memory','isolation','permissionMode','tools','disallowedTools'].filter(key=>item.metadata[key]!==undefined);
   if(unsupported.length)error('CAPABILITY_OPTION_UNSUPPORTED',item.path+': cannot apply '+unsupported.join(', ')+'; this capability was not invoked. Use explicitly supported local execution/delegation with the workspace permission policy.');
@@ -151,7 +162,7 @@ export function operation(request,cwd){
   }
   if(action==='job'){
     const opName=request.operation??'status';
-    if(opName==='cancel')return {tool:'Bash',command:'windows-workspace job cancel',file:cwd,mutating:true,input:{command:'windows-workspace job cancel'}};
+    if(opName==='cancel'||opName==='reclaim')return {tool:'Bash',command:'windows-workspace job '+opName,file:cwd,mutating:true,input:{command:'windows-workspace job '+opName}};
     if(opName==='status'||opName==='output')return {tool:'Read',command:'',file:cwd,mutating:false,input:{file_path:cwd}};
     return {tool:'Bash',command:'windows-workspace job '+opName,file:cwd,mutating:true,unknownOperation:true,input:{command:'windows-workspace job '+opName}};
   }

@@ -2,6 +2,7 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import {randomUUID} from 'node:crypto';
+import {replaceFile} from './atomic-file.mjs';
 const sleep=ms=>new Promise(resolve=>setTimeout(resolve,ms));
 const projectIdPattern=/^[a-f0-9]{64}$/;
 const uuidPattern=/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
@@ -47,6 +48,46 @@ async function reclaimStoppedJob(root,id,dir,owner){
   const retired=path.join(path.dirname(dir),`${id}.recovered-${owner.token}`);
   try{await fs.rename(dir,retired);return true;}
   catch(error){if(['ENOENT','EEXIST','ENOTEMPTY','EACCES','EPERM','EBUSY'].includes(error.code))return false;throw error;}
+}
+// Explicit operator recovery. A dead direct child does not establish that its
+// descendants have exited, so launched commands also require a confirmation.
+export async function reclaimJob(root,projectId,requestId,{confirmedNoDescendants=false,heartbeatAgeMs=10000}={}){
+  if(!projectIdPattern.test(projectId)||!/^[a-zA-Z0-9_-]{1,100}$/.test(requestId??''))throw Object.assign(new Error('Invalid job identity'),{code:'INVALID_ID'});
+  const refuse=message=>{throw Object.assign(new Error(message),{code:'RECLAIM_UNCONFIRMED'});};
+  const jobDir=path.join(root,'jobs',projectId,requestId),file=path.join(jobDir,'status.json');
+  const status=await fs.readFile(file,'utf8').then(JSON.parse);
+  const names=await fs.readdir(path.join(root,'writers')).catch(e=>e.code==='ENOENT'?[]:Promise.reject(e));
+  const matches=[];
+  for(const id of names.filter(name=>projectIdPattern.test(name))){
+    const owner=await writerStatus(root,id);
+    if(owner.kind==='job'&&owner.requestId===requestId&&owner.job?.projectId===projectId)matches.push({id,owner});
+  }
+  if(matches.length!==1)refuse('Expected exactly one matching job writer. Inspect the writer and job records before retrying.');
+  const {id,owner}=matches[0],token=status.runnerToken;
+  if(!uuidPattern.test(token??'')||!uuidPattern.test(owner.token??'')||owner.job?.runnerToken!==token||owner.pid!==status.runnerPid||status.requestId!==requestId)refuse('Job and writer identities do not match; no recovery was attempted.');
+  const request=await fs.readFile(path.join(jobDir,'request.json'),'utf8').then(JSON.parse).catch(()=>null);
+  if(request?.requestId!==requestId||request?.project?.projectId!==projectId)refuse('Saved request does not match this project and job.');
+  if(!runnerExited(status.runnerPid))refuse('Runner is alive or its exit cannot be confirmed. Inspect the runner process before retrying.');
+  const heartbeat=await fs.stat(path.join(jobDir,'heartbeat-'+token)).catch(e=>e.code==='ENOENT'?null:Promise.reject(e));
+  if(!heartbeat||Date.now()-heartbeat.mtimeMs<=heartbeatAgeMs)refuse('Runner heartbeat is missing or not stale. Inspect the task before retrying.');
+  const launched=await fs.stat(path.join(jobDir,'command-launch-'+token)).then(()=>true,e=>{if(e.code==='ENOENT')return false;throw e;});
+  if(launched){
+    if(!Number.isSafeInteger(status.childPid)||status.childPid<1)refuse('The launched command has no recorded child PID. Inspect the process tree manually; the lock remains held.');
+    if(!runnerExited(status.childPid))refuse('Child process is alive or its exit cannot be confirmed. Inspect and stop the correct process tree before retrying.');
+    if(!confirmedNoDescendants)refuse('Confirm that no descendants of the command are still running, then retry reclaim with confirmedNoDescendants=true. A dead child alone is not proof.');
+  }
+  if(!['running','queued',...finalJobStatuses].includes(status.status))refuse('Job status cannot be safely reclaimed. Inspect the job record.');
+  if(finalJobStatuses.has(status.status)&&status.cancellationWarning)refuse('Process-tree termination was not confirmed. Inspect the job before reclaiming.');
+  if(!finalJobStatuses.has(status.status)){
+    const final={...status,status:launched?'failed':'cancelled',completedAt:new Date().toISOString(),error:launched?'Runner exited before recording a result; execution outcome is unknown. Writer reclaimed after explicit process-tree confirmation.':'Runner exited before launching the command; writer reclaimed.',recovery:{via:'explicit-reclaim',lastHeartbeat:new Date(heartbeat.mtimeMs).toISOString(),runnerPid:status.runnerPid,childPid:status.childPid??null,descendantsConfirmed:launched&&confirmedNoDescendants}};
+    const temp=file+'.'+randomUUID()+'.tmp';
+    try{await fs.writeFile(temp,JSON.stringify(final,null,2));await replaceFile(temp,file);}finally{await fs.unlink(temp).catch(()=>{});}
+  }
+  if(!await reclaimStoppedJob(root,id,directory(root,id),owner)){
+    const retired=await fs.readFile(path.join(root,'writers',id+'.recovered-'+owner.token,'owner.json'),'utf8').then(JSON.parse).catch(()=>null);
+    if(retired?.token!==owner.token)refuse('Job was marked terminal but its writer could not be retired. Retry reclaim after inspecting the writer.');
+  }
+  return {requestId, status:finalJobStatuses.has(status.status)?status.status:(launched?'failed':'cancelled'), retiredWriter:id+'.recovered-'+owner.token};
 }
 export async function acquireWriter(root,id,{kind='operation',requestId,job,waitMs=10000,isCancelled=()=>false,onWait=()=>{}}={}){
   const dir=directory(root,id),deadline=Date.now()+waitMs;await fs.mkdir(path.dirname(dir),{recursive:true});

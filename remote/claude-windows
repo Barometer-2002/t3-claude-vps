@@ -5,8 +5,15 @@ export WINDOWS_BRIDGE_ROOT="$bridge_root"
 export PATH="$bridge_root:$PATH"
 claude_command=$(cat "$bridge_root/claude-path")
 if [[ -n "${WINDOWS_PROJECT_CWD:-}" ]]; then
-  export CODEXHOST_CLI_PATH="$bridge_root/windows-agent"
   instructions=$(cat "$bridge_root/bridge-instructions.md")
+  if [[ "${CLAUDE_VPS_CLIENT:-}" == "codexhost" ]]; then
+    export CODEXHOST_CLI_PATH="$bridge_root/windows-agent"
+    export WINDOWS_AGENT_AVAILABLE=1
+    instructions+=$'\n\n当前客户端：CodexHost。\n\n'
+    instructions+=$(cat "$bridge_root/bridge-codexhost-instructions.md")
+  else
+    export WINDOWS_AGENT_AVAILABLE=0
+  fi
   mcp_config="$bridge_root/mcp-config.private.json"
   if [[ -n "${WINDOWS_LOCAL_MCP_SERVERS:-}" || "${WINDOWS_T3_MCP:-}" == "1" ]]; then
     mcp_config=$(python3 -c '

@@ -145,6 +145,7 @@ async function install(t3Home, { shimDir = defaultShimDir(), offline = false } =
     driver: 'claudeAgent',
     displayName: prior?.displayName ?? DISPLAY_NAME,
     enabled: prior?.enabled ?? true,
+    environment: [...(Array.isArray(prior?.environment) ? prior.environment.filter(item => String(item?.name ?? '').toUpperCase() !== 'CLAUDE_VPS_CLIENT') : []), {name:'CLAUDE_VPS_CLIENT',value:'t3',sensitive:false}],
     config: {
       ...prior?.config,
       enabled: prior?.config?.enabled ?? true,
