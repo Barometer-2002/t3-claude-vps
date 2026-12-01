@@ -1,76 +1,101 @@
 # 运维与排障
 
-先判断故障在哪一层，再决定重载客户端、修复接入还是恢复事务。诊断命令从源码根目录执行，自定义目录时沿用原来的参数或环境变量。
+日常排障优先通过分级检查命令定位问题出在 **本机配置 / 核心桥接 / 共享 Shim / 远端 Relay / 宿主 UI** 哪一层，再决定重载客户端、重装注册还是恢复事务。所有管理命令均从源码根目录运行；自定义目录时沿用安装时的参数或环境变量。
 
-## 检查状态
+---
+
+## 1. 全链路状态检查
 
 ```powershell
-node .\plugin\diagnose.mjs --json          # 核心桥接，默认含远端检查
-node .\plugin\diagnose.mjs --local --json  # 只检查本机
-node .\t3-native\manage-native.mjs status  # T3 Provider
-node .\shim\manage-shim.mjs status         # 共享 Shim
-node .\acp\manage-acp.mjs status           # ACP 包装器
+# 1. 核心桥接与 VPS 双工链路诊断（去掉 --local 时默认连接 VPS 探活）
+node .\plugin\diagnose.mjs --json
+node .\plugin\diagnose.mjs --local --json
+
+# 2. T3 Code 原生实例、共享 Shim 与 ACP 包装器分别检查（加 --offline 跳过 SSH）
+node .\t3-native\manage-native.mjs status
+node .\shim\manage-shim.mjs status
+node .\acp\manage-acp.mjs status
 ```
 
-- `diagnose.mjs` 覆盖依赖、远端协议、任务和锁状态。退出码 `0` 无必需项失败，`1` 有必需项失败。
-- T3/Shim 状态区分离线自检、版本缓存和远端探针。ACP 状态含包装器自检和上游入口检查。管理器支持 `--offline`。
-- `plugin-activation` 对比已安装与宿主加载的版本：`current` 一致，`stale` 需重载，`not-loaded` 需检查插件实例。
-- **状态检查不提交模型请求**。桌面渲染、权限提示和真实账号需在客户端单独验证。
+- `diagnose.mjs` 检查两端依赖、协议版本、工作区写入锁及持久化任务状态（退出码 `0` 表示必需检查全部通过）。
+- `manage-native` / `manage-shim` / `manage-acp` 会区分 **源码与已安装文件 SHA-256 匹配**、**离线自检（`--self-test`）**、**ACP stdio 握手自检** 与 **远端实时版本/连通探针**。
+- `plugin-activation`（CodexHost 模式）对比已安装与宿主加载版本：`current` 为已生效，`stale` 需重启宿主，`not-loaded` 需确认插件启用。
+- **状态探针不消耗模型配额**：真正模型请求、桌面界面渲染与权限审批需在客户端发送测试对话单独确认。
 
-## SSH 线路
+---
 
-`ssh-route` 显示已观测会话线路，`diagnostic-route` 反映诊断新建连接的结果。VPS 看到外部对端时记为 `direct`，看到本机代理时记为 `local-proxy`。
+## 2. SSH 选路与连通性排查
 
-失败时先看阶段和原因（主机密钥不匹配、认证失败、握手超时、找不到代理）。隔离 SSH 问题时按 [安装指南](SETUP.md#配置-ssh) 用相同别名检查。
+`diagnose.mjs` 中的 `ssh-route` 与 `diagnostic-route` 分别记录近期会话线路与诊断新建连接的结果：
+- VPS 看到直接外网/本机 IP 记为 `direct`，看到本地隧道/代理记为 `local-proxy`。
+- 常见失败归因：`host-key-mismatch`（先用相同别名手动 `ssh` 确认主机指纹）、`auth-failed`（检查 `~/.ssh/config` 密钥与权限）、`handshake-timeout`、`route-helper-unavailable`（核对 `cloudflared` / `socks5`）。
 
-## 升级
+---
 
-1. 结束正在运行的任务，保留源码目录的 `transactions`。读 [更新记录](../CHANGELOG.md) 确认改动。
-2. 重新运行原安装命令。安装器验证依赖版本和哈希，桥接事务完成后才注册客户端。
-3. 核心已验证而客户端注册失败时，用相应管理器的 `install` 修复。
-4. 重开客户端，用原测试项目核对模型回复、文件读取和续接。
+## 3. 安全升级与事务回滚
 
-## 事务恢复
+### 升级步骤
+1. 等待当前所有对话与后台命令任务结束，保留源码目录中的 `transactions\` 备份目录；查阅 [CHANGELOG.md](../CHANGELOG.md) 了解版本变更。
+2. 重新执行对应的安装命令（例如 `pwsh -NoProfile -File .\install.ps1 -T3Only -WithAcp`）。安装器先完成双端准备、校验哈希并原子提交事务，最后再刷新注册。
+3. 若远端已更新而本机某个客户端入口注册异常，可单独重跑 `node .\t3-native\manage-native.mjs install` 或 `node .\acp\manage-acp.mjs install`。
+4. 重启客户端并在隔离/测试项目中抽查读写与续接。
 
-桥接部署记录备份、并发检查和哈希。跨机器中断可能留下待恢复事务。查看 `installation-workspace.json` 的 `transaction` 字段：
+### 跨机部署事务回滚
+查看根目录 `installation-workspace.json` 的 `transaction` 字段，然后执行：
 
 ```powershell
 python .\installer\deploy-transaction.py --rollback .\transactions\TRANSACTION_ID
 ```
 
-回滚核对备份与当前文件，遇到冲突停止。它只处理该事务记录的文件。T3/ACP 注册需分别核对。
+回滚器会逐一校验备份与当前文件哈希（遇到冲突立即停下保护现场）。若仅是 T3/ACP 入口异常，还需分别运行对应的管理器恢复。
 
-## 卸载
+---
 
-先结束使用相关组件的会话。
+## 4. 断线任务核对与写锁回收
 
-| 目标 | 命令 | 影响 |
-| --- | --- | --- |
-| T3 接入 | `pwsh -NoProfile -File .\uninstall.ps1` | 删除 Provider 注册。保留 `claude-home`、Shim 和核心。 |
-| ACP 接入 | `pwsh -NoProfile -File .\install.ps1 -AcpOnly -Uninstall` | 移除 ACP 文件。保留 Shim 和核心。 |
-| CodexHost | `pwsh -NoProfile -File .\install.ps1 -Disable` | 从启用列表移除插件，重载宿主生效。 |
+当 SSH 在命令执行期间中断或客户端异常退出时，本机 `job-broker` 启动的命令不会失去追踪，但可能继续持有项目写锁以防并发破坏：
 
-保留 VPS 的 `~/.claude`、工作区映射和两端事务，才能继续使用相应历史和恢复记录。
+1. 先以原 `requestId` 查询任务状态与输出（`windows-workspace '{"action":"job","requestId":"原任务ID","operation":"status"}'` 与 `"operation":"output"`）。
+2. 如日志/系统确认命令进程树及所有后代进程均已退出，再执行显式写锁回收：
 
-## 日志清理
+```text
+windows-workspace '{"action":"job","requestId":"原任务ID","operation":"reclaim","confirmedNoDescendants":true}'
+```
 
-从已安装的插件目录运行 `maintenance.mjs`：
+回收前会核对心跳是否过期、runner 与进程 PID 是否已消失、任务与租约身份是否一致；已启动的命令会记为 `failed`，租约记录改名保留以供复盘。若进程仍在运行，必须先确认归属后安全终止整棵进程树再重试，切勿盲目重跑破坏文件。
+
+---
+
+## 5. 日志清理与卸载
+
+### 清理旧任务日志与搜索快照
+
+在核心插件安装目录（默认 `%USERPROFILE%\.codexhost\plugins\claude-vps`）运行：
 
 ```powershell
 node .\maintenance.mjs --dry-run --age-days 30
 node .\maintenance.mjs --apply --age-days 30 --max-bytes 268435456
 ```
 
-按完成时间和状态挑选旧任务日志和搜索快照。活动任务、媒体缓存和事务数据继续保留。
+维护工具只清理超期已终结任务日志与搜索快照，**保留活跃任务、媒体缓存与部署事务**。
 
-## 常见问题
+### 分层卸载
 
-| 现象 | 处理 |
+卸载前先结束使用对应入口的会话：
+
+| 目标范围 | 命令 | 保留与清除内容 |
+| --- | --- | --- |
+| **仅卸载 T3 原生接入** | `pwsh -NoProfile -File .\uninstall.ps1` | 移除 T3 Provider 注册；保留 `claude-home`、共享 Shim、核心桥接与 VPS 历史。 |
+| **仅卸载 ACP 包装器** | `pwsh -NoProfile -File .\install.ps1 -AcpOnly -Uninstall` | 移除 `%USERPROFILE%\.claude-vps\acp`（含镜像缓存）；保留共享 Shim 与 T3 接入。 |
+| **停用 CodexHost 插件** | `pwsh -NoProfile -File .\install.ps1 -Disable` | 将 `claude-vps` 从启用清单移除并重载宿主。 |
+
+---
+
+## 6. 常见故障速查
+
+| 故障现象 | 建议处理 |
 | --- | --- |
-| 远端 Claude 或 Node 路径失效 | 在 VPS 核对可执行文件，更新 [配置](CONFIGURATION.md) 并重新部署。 |
-| 账号要求重新授权 | 在 VPS 终端执行 `claude auth login`，然后重新打开会话。 |
-| 任务结果未知或锁仍在 | 用原 `requestId` 查询状态，确认终态前不要重新执行。 |
-| 能聊天但某个工具不可用 | 检查工具启用状态、权限和客户端是否刷新了目录。 |
-| 执行器显示 `stopped` / `unavailable` | 任务是否完成以自身终态为准。 |
-
-报告问题时附上脱敏版本、安装模式、失败阶段和最小复现步骤。
+| 远端找不到 `claude` 或 `node` | 在 VPS 终端 `command -v claude node` 确认绝对路径，更新配置后重新部署。 |
+| 提示账号未登录或 Token 过期 | 在 VPS 终端运行 `claude auth login` 重新授权，随后在客户端新开或重连会话。 |
+| ACP `session/load` / `list` 找不到会话 | 确认传入的 Windows `cwd` 与原项目规范路径一致，检查 VPS 端 `acp-session-mirror.mjs` 已随最新事务部署且 `.windows-project.json` 未被改动。 |
+| 本机某个工具/MCP 不可用 | 核对权限规则（`allow`/`ask`/`deny`）、Plan 模式限制、`prepare-mcp.py` 启用状态及两端版本。 |

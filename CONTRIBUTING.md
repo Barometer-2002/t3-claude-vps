@@ -1,34 +1,41 @@
 # 贡献指南
 
-在源码仓库中开发和验证。提交时逐文件挑选源码、公开示例和文档。个人安装目录里的配置和运行数据只供本地验证。
+请在源码仓库中开发并依托隔离环境验证改动；个人部署目录中的私人配置文件、SSH 别名、登录状态、日志与未审查截图均不得进入 Git 历史。
 
-## 修改从哪里开始
+---
 
-- **客户端接入**（`shim/`、`t3-native/`、`acp/`）：改动宿主协议或权限时，核对其他入口依赖的公共行为。
-- **共享核心**（`plugin/`、`installer/`、`remote/`）：更新上游来源的实现时，检查插件 ID、目录和旧数据兼容性。见 [Fork 说明](docs/FORK_CHANGES.md)。
-- **扩展工具**：按 [扩展接口](docs/EXTENDING.md) 说明执行位置、权限和失败语义。
+## 代码结构与修改指南
 
-## 验证
+- **客户端入口与协议适配**（`t3-native/`、`acp/`、`shim/`）：修改协议解析、流展示或 `workspace-presenter` / `session-mirror` 时，需同时核对共享 Shim 与另一端（T3 原生或 ACP）的兼容性，以及 [四种接入方式全量对比](docs/COMPARISON.md) 的准确性。
+- **共享核心与跨端工作区**（`plugin/`、`remote/`、`installer/`）：改动公共底座前确认同时兼容 T3 原生、ACP 与 CodexHost 三条路线，并遵守 [扩展工具接口指南](docs/EXTENDING.md) 与 [Fork 规范](docs/FORK_CHANGES.md)。
+- **文档与公开声明**：更新功能或能力边界后，同步更新 `README.md` 与 `docs/*.md`，并在公开示例中使用 `my-linux-host`、`vps.example.com`、`YOUR_USER` 等脱敏占位值。
 
-在隔离项目中验证实际变动路径。优先运行对应的定向测试，再运行相关隔离测试。记录测试所用宿主、模式和版本。
+---
+
+## 本地检查与测试流程
+
+1. 优先针对变动模块运行定向 `node --test`，改动收敛后运行全量隔离测试：
+
+```powershell
+node --test tests/*.test.mjs
+```
+
+2. 发布、暂存或提交分支前，按顺序执行完整静态检查、自检、空白符检查与公开防泄漏扫描：
 
 ```powershell
 python .\scripts\check.py
 git diff --check
-```
-
-暂存后检查要公开的内容：
-
-```powershell
+python .\scripts\check-public.py
+# 若已执行 git add 准备提交，再检查实际暂存区：
 python .\scripts\check-public.py --staged
 git diff --cached --check
-git diff --cached
 ```
 
-CI 在 Windows 和 Linux 跑源码与公开内容检查，覆盖 Shim 与 ACP 离线自检，Windows 上还编译启动器并试跑。
+CI 会在 Windows 与 Linux 上运行静态语法校验、公开内容检查、`--self-test --pure` 自检，并在 Windows 上实际编译启动器验证。
 
-## 公开材料
+---
 
-发布前审查私有路径、账号、授权、聊天、任务日志和备份。测试脚本留在本地开发目录。截图由检查器绑定固定路径和内容哈希，新增截图需单独检查。提交使用可公开的作者身份。
+## 临时产物管理
 
-将本地验证脚本放在 `tests/` 或 `_checks/`，将临时渲染和导出放在 `output/`。文档正式引用的图片放在 `docs/assets/`。清理开发产物时，保留安装配置、运行状态和 `transactions/` 中用于回滚的记录。部署数据的清理方法见 [运维与排障](docs/OPERATIONS.md#日志清理)。
+- 本地测试脚本放在 `tests/` 或 `_checks/`，临时导出放在 `output/`；正式文档引用图片放在 `docs/assets/`（`scripts/check-public.py` 对随附图片校验固定路径与 SHA-256，新增图片需同步更新并人工审阅）。
+- 清理临时产物时保留 `transactions\` 中的跨机恢复记录与用户数据；旧日志与快照清理参阅 [运维与排障](docs/OPERATIONS.md#5-日志清理与卸载)。

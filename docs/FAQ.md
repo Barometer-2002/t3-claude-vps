@@ -1,53 +1,47 @@
-# 常见问题
+# 常见问题（FAQ）
 
-## 已经在用上游插件，怎么换到这个 fork？
+## 1. 这套方案能省额度、减少 Token 消耗或比本机更快吗？
 
-保留现有 `bridge-config.local.json`、插件目录和 VPS 工作区根目录。按 [兼容说明](COMPATIBILITY.md#codexhost-插件) 选择安装组合。安装后检查远端映射，恢复一个已有聊天。改了根目录或 SSH 用户需要单独处理历史。
+**不能。** 远端跑的是同一套官方 Claude Code 并连接同一模型服务，Token 计费与额度规律与本机直连完全一致；工具读写还要额外走一次 Windows ↔ VPS 的 SSH 往返，速度不可能快过纯本机直连。它的核心价值是 **“账号固定在 VPS 防环境波动风控 + 代码、测试和本机 MCP 继续留在熟悉的 Windows 环境执行”**。
 
-## 只用 T3 Code 或 ACP，需要 CodexHost 吗？
+## 2. 在 T3 Code 里，应该用 `Claude VPS` 还是 `Claude VPS ACP`？
 
-不需要。用 `configure.py --t3-only` 生成独立配置即可。见 [安装指南](SETUP.md)。
+**主力日常开发永远优先用原生 `Claude VPS`（`claudeAgent` 驱动）。**
 
-## 官方 Claude Code、本机 Claude 和 Claude VPS Provider 什么关系？
+两者背后的模型与 VPS 账号完全一致，但 T3 Code 对自家的通用 `acpRegistry` 驱动做了大量功能裁剪——在 T3 中走 ACP 无法显示顶部 **5h / 7d 订阅额度环**，统计面板的 **累计令牌与平均缓存命中率** 会显示为 `—`，且不支持会话内热切模型、不停流实时插话与 UI 分叉。`Claude VPS ACP` 主要用于 **接入 T3 以外的标准 ACP v1 客户端**（如 Zed / JetBrains 等）或在 ACP 通道做兼容验证。完整对照见 [四种接入方式全量对比](COMPARISON.md)。
 
-- **VPS 上的官方 Claude Code**：决定账号、认证和服务连接。
-- **T3 的 Claude VPS Provider**：独立配置和 `claude-home`，启动 Shim 连接 VPS。
-- **本机 Claude**：原有设置不变，仍供默认 Provider 使用。
+## 3. ACP 客户端现在支持会话列表、回放和分叉了吗？会不会把 VPS 上的其他项目混进来？
 
-## 额度和模型为什么与 VPS 终端有差别？
+**已全部支持，且绝对隔离。**
 
-T3 的额度和模型显示取决于 T3 版本、远端 CLI 返回值和账号能力。`Default`、`Auto` 是宿主的选择策略。CodexHost 额度查询失败时可能沿用上次快照。
+最新版本的 `claude-vps-acp` 内置了按需双向镜像（`acp/session-mirror.mjs` + `remote/acp-session-mirror.mjs`）：
+- 支持 `session/list`、`session/load`（自动还原历史 `windows-workspace` 调用卡片）、`session/fork`、`session/set_title`、`session/delete` 与 `session/resume`；
+- 每次操作均严格按 Windows `cwd` 与 VPS 协调目录 `.windows-project.json` 校验项目归属，绝不会混入其他 Windows 项目或 VPS 本机的原生历史；
+- 无后台常驻进程，`list` 对未变更会话传 **0 字节**，变更会话只拉取头尾元信息，不白白消耗 VPS 资源。详见 [ACP v1 指南](ACP.md)。
 
-## 文件为什么显示成 Read、Edit、Bash 卡片？
+## 4. 为什么我的本地 MCP 密码、Token 和本地环境变量不会传到 VPS？
 
-T3 Shim 把 `windows-workspace` 事件转换成客户端能呈现的工具卡片。实际执行仍在 Windows。设 `CLAUDE_VPS_RAW_TOOL_FRAMES=1` 可看原始帧。
+Shim 在本机预先拦截 `--mcp-config`、`mcp_set_servers` 及包含 `ANTHROPIC`、`API_KEY`、`TOKEN`、`SECRET`、`PASSWORD`、`BASE_URL`、`AUTH` 等敏感字段的环境变量：真实 HTTP/SSE 连接和 Stdio MCP 子进程全部运行在 Windows 的 `LocalMcpHub` 内，VPS 端只收到不含敏感信息的 `mcp-local.py --server <name>` 存根。
 
-## 拖入的附件不可用？
+## 5. 只用 T3 Code 或 ACP，还需要安装 CodexHost 吗？
 
-检查宿主是否提供了可读路径、文件是否还在、图片/PDF 是否超 5 MiB。把小图保存到项目后重新读取。见 [附件指南](ATTACHMENTS.md)。
+不需要。使用 `python .\installer\configure.py --ssh-host <你的别名> --t3-only` 即可生成完全独立的配置，不要求安装或启用 CodexHost。
 
-## ACP 客户端重启后，怎么继续旧对话？
+## 6. 已经在用上游 `vv-get-ti/claude-vps-bridge`，怎么平滑切到本 fork？
 
-客户端用原会话 ID 和原 Windows 工作目录调用 `session/resume`。旧消息由客户端自行保存和显示，ACP 的会话列表、历史回放和分支接口暂未开放。见 [ACP 续接说明](ACP.md#续接旧会话)。
+保留现有的 `bridge-config.local.json`、插件目录和 VPS 工作区根目录（如使用了 CodexHost），按 [兼容说明](COMPATIBILITY.md) 选择对应组合重新运行 `install.ps1` 部署，然后运行 `node .\plugin\diagnose.mjs --json` 核对并恢复已有会话即可。
 
-## T3 Code 的聊天分支会复制项目吗？断线后能重做任务吗？
+## 7. 会话分叉（Fork）会复制整个 Windows 项目目录吗？
 
-分支继承会话状态，共用同一 Windows 项目。需要文件隔离时手动创建 Git worktree。断线后用原 `requestId` 查状态，确认是否已执行再决定下一步。见 [连接中断说明](ARCHITECTURE.md#连接中断与恢复)。
+**不会。** 无论是原生 `--fork-session` 还是 ACP `session/fork`，分叉的都是对话上下文，仍然共用同一个 Windows 项目目录；若需要并行修改代码隔离文件，请先手动建立 Git worktree，再在新工作区目录打开会话。
 
-## 中断后的任务一直占着项目写锁怎么办？
+## 8. 拖入或粘贴的图片/PDF 在聊天里打不开怎么排查？
 
-先用原 `requestId` 查询任务和输出，检查 Windows 上的 runner、命令子进程及其后代。确认命令进程树均已退出后，可执行 `windows-workspace '{"action":"job","requestId":"原任务ID","operation":"reclaim","confirmedNoDescendants":true}'`。回收还会检查心跳过期、runner 和子进程 PID 已不存在，以及任务和租约身份一致；无法确认时不会释放。已启动的任务会标为失败，执行结果仍可能未知，不要盲目重跑。租约目录改名保留以供排查。命令尚未启动的任务无需 `confirmedNoDescendants`。进程仍在运行时先确认它属于该任务并安全停止整棵进程树，再重试；无法确认时保留锁。
+依次核对：[附件指南](ATTACHMENTS.md) 中的 **5 MiB 单文件上限**、Windows 源文件是否被删除/移动、T3 是否把可读路径传给了 Shim（自定义路径可配 `CLAUDE_VPS_ATTACHMENT_DIRS`），以及客户端界面本身是否支持预览该格式。
 
-## 如何卸载？
+## 9. 如何反馈问题或上报安全隐患？
 
-| 目标 | 命令 |
-| --- | --- |
-| T3 | `pwsh -NoProfile -File .\uninstall.ps1` |
-| ACP | `pwsh -NoProfile -File .\install.ps1 -AcpOnly -Uninstall` |
-| CodexHost | `pwsh -NoProfile -File .\install.ps1 -Disable` |
-
-各入口影响范围见 [卸载说明](OPERATIONS.md#卸载)。
-
-## 问题报给谁？
-
-记录接入方式、版本、失败阶段和最小复现。T3/ACP/Shim 的问题提交到本仓库。能在上游独立复现的可同时反馈 [上游仓库](https://github.com/vv-get-ti/claude-vps-bridge)。安全问题按 [安全说明](../SECURITY.md) 处理。
+提交 Issue 前请先运行状态命令确认阶段，附上脱离隐私信息的版本、接入模式（T3 原生 / ACP / CodexHost）、报错阶段及最小复现步骤：
+- T3 原生、ACP 包装器、Shim 与本地 MCP 问题提交至本仓库；
+- 确定可在上游独立复现的基础工作区或 CodexHost 问题可同步反馈给 [上游仓库](https://github.com/vv-get-ti/claude-vps-bridge)；
+- 安全漏洞请严格按 [安全说明](../SECURITY.md) 的私密渠道披露。
