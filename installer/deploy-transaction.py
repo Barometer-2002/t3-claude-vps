@@ -79,7 +79,7 @@ def main():
         if content is not None and dest.suffix=='.mjs':
             check=stage/(key+'.mjs');check.write_bytes(content);subprocess.run([str(node),'--check',str(check)],check=True,capture_output=True)
     names=('remote-config.mjs','bridge_paths.py','windows-agent','remote-server.mjs','claude-stream-relay.mjs','mcp-local.py','remote-transport.mjs','transport-proxy.py','ssh_ingress.py','relay-lock.py','transport-streams.mjs','relay-ledger.mjs','relay-channel.mjs','tool-bridge.mjs','context-delta.mjs','context-notice.mjs','prompt-cache.mjs','initialize-prompt.mjs','compact-context.py','workspace-request.py','workspace-map.mjs','fork-state.mjs','workspace-guard.py','workspace-settings.json','bridge-instructions.md','claude-windows','media-transfer.py','adapter-loader.mjs','start-transport','check-health','windows-workspace')
-    names=(*names,'bridge-codexhost-instructions.md')
+    names=(*names,'bridge-codexhost-instructions.md','acp-session-mirror.mjs')
     payload={n:(REMOTE/n).read_text(encoding='utf8') for n in names}
     payload['bridge-manifest.json']=(PLUGIN/'manifest.json').read_text(encoding='utf-8')
     payload.update({name:(INSTALLER/name).read_text(encoding='utf-8') for name in protocol_files})

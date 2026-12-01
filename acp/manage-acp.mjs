@@ -32,6 +32,7 @@ export const ACP_EXE_NAME = 'claude-vps-acp.exe';
 export const SHIM_PATH_NAME = 'shim-path.txt';
 export const ACP_SCRIPT_ASSETS = [
   { name: 'workspace-presenter.mjs', src: path.join(acpSourceDir, 'workspace-presenter.mjs') },
+  { name: 'session-mirror.mjs', src: path.join(acpSourceDir, 'session-mirror.mjs') },
   { name: 'claude-vps-acp.mjs', src: path.join(acpSourceDir, 'claude-vps-acp.mjs') },
   { name: 'package.json', src: path.join(acpSourceDir, 'package.json') },
   { name: 'package-lock.json', src: path.join(acpSourceDir, 'package-lock.json') },
@@ -108,7 +109,9 @@ async function runAcpStdioHandshakeTest(exePath, { shimExe, env = process.env } 
       const valid = initResp.protocolVersion === 1
         && caps?.mcpCapabilities?.sse === false
         && caps?.mcpCapabilities?.acp === false
-        && caps?.loadSession === false
+        && caps?.loadSession === true
+        && Object.hasOwn(caps?.sessionCapabilities ?? {}, 'list')
+        && Object.hasOwn(caps?.sessionCapabilities ?? {}, 'fork')
         && Object.hasOwn(caps?.sessionCapabilities ?? {}, 'resume')
         && !('providers' in (caps ?? {}));
       finish(valid

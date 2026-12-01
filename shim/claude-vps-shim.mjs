@@ -408,6 +408,104 @@ async function verifyAcpResume(bridgeRoot, workspaceInfo, sessionId) {
   return matched;
 }
 
+function encodeMirrorProjectDir(dirPath) {
+  let normalized;
+  try {
+    normalized = realpathSync(dirPath);
+  } catch {
+    normalized = path.resolve(dirPath);
+  }
+  const replaced = normalized.replace(/[^a-zA-Z0-9]/g, '-');
+  if (replaced.length <= 200) return replaced;
+  let hash = 0;
+  for (let i = 0; i < normalized.length; i++) {
+    hash = ((hash << 5) - hash + normalized.charCodeAt(i)) | 0;
+  }
+  return `${replaced.slice(0, 200)}-${Math.abs(hash).toString(36)}`;
+}
+
+export async function uploadAcpForkIfNeeded({ config, routes, remoteNode, info, sessionId }) {
+  const mirrorDir = typeof process.env.CLAUDE_VPS_ACP_MIRROR_DIR === 'string' && process.env.CLAUDE_VPS_ACP_MIRROR_DIR.trim()
+    ? path.resolve(process.env.CLAUDE_VPS_ACP_MIRROR_DIR.trim())
+    : null;
+  if (!mirrorDir || !UUID_RE.test(sessionId)) return;
+
+  const winKey = encodeMirrorProjectDir(info.cwd);
+  const localFile = path.join(mirrorDir, 'projects', winKey, `${sessionId}.jsonl`);
+  if (!existsSync(localFile)) return;
+
+  const indexPath = path.join(mirrorDir, '.mirror-index.json');
+  let index = { version: 1, sessions: {} };
+  try {
+    const parsed = JSON.parse(await readFile(indexPath, 'utf8'));
+    if (parsed && typeof parsed === 'object' && parsed.sessions && typeof parsed.sessions === 'object') {
+      index = parsed;
+    }
+  } catch {}
+
+  if (index.sessions[sessionId]?.remoteCwd) return;
+
+  const content = await readFile(localFile, 'utf8');
+  const mirrorScript = `${config.remoteRoot}/acp-session-mirror.mjs`;
+  const remoteCmd = `${shellQuote(remoteNode)} ${shellQuote(mirrorScript)} upload_fork`;
+  const body = JSON.stringify({
+    workspaceInfo: {
+      cwd: info.cwd,
+      projectId: info.projectId,
+      machineId: info.machineId,
+      machine: info.machine,
+    },
+    sessionId,
+    localCwd: info.cwd,
+    content,
+  });
+
+  const res = await routes.firstAvailable(route => new Promise((resolve, reject) => {
+    const sshArgs = route.args(remoteCmd, { connectTimeout: 12, keepAlive: false });
+    const child = spawn(config.sshExecutable, sshArgs, {
+      windowsHide: true,
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    let stdout = '';
+    let stderr = '';
+    const timer = setTimeout(() => {
+      try { child.kill(); } catch {}
+      reject(Object.assign(new Error('SSH upload_fork timed out'), { code: 'HANDSHAKE_TIMEOUT' }));
+    }, RELAY_START_TIMEOUT_MS);
+    child.stdout.on('data', d => { stdout += d.toString('utf8'); });
+    child.stderr.on('data', d => { stderr += d.toString('utf8'); });
+    child.on('error', err => { clearTimeout(timer); reject(err); });
+    child.on('close', code => {
+      clearTimeout(timer);
+      if (code !== 0) {
+        reject(new Error(stderr.trim() || `Remote fork upload failed with exit code ${code}`));
+        return;
+      }
+      try {
+        resolve(JSON.parse(stdout.trim()));
+      } catch (err) {
+        reject(new Error(`Invalid JSON from remote upload_fork: ${err.message}`));
+      }
+    });
+    child.stdin.end(body, 'utf8');
+  }));
+
+  if (res?.remoteCwd) {
+    index.sessions[sessionId] = {
+      localCwd: info.cwd,
+      winKey,
+      remoteCwd: res.remoteCwd,
+      mtimeMs: res.mtimeMs,
+      size: res.size,
+      full: true,
+      hasHead: true,
+    };
+    const tmp = `${indexPath}.${process.pid}.${Date.now()}.tmp`;
+    await writeFile(tmp, JSON.stringify(index, null, 2), 'utf8');
+    await rename(tmp, indexPath);
+  }
+}
+
 function shellQuote(value) {
   return `'${String(value).replaceAll("'", "'\\''")}'`;
 }
@@ -1407,6 +1505,46 @@ function mcpCallApprovalKey(server, toolName, args) {
   return `${server}\0${toolName}\0${createHash('sha256').update(JSON.stringify(canonicalJsonValue(args ?? {}))).digest('hex')}`;
 }
 
+export function prepareInitializeControlRequest(request, {
+  parsedMcpServers = {},
+  localMcpHub,
+  remoteRoot,
+  cwd,
+  probeOnly = false,
+  hasPendingInitMcp = false,
+} = {}) {
+  const nextReq = { ...request };
+  let staged = null;
+  if (nextReq.settings !== undefined) {
+    const parsedSettings = typeof nextReq.settings === 'string' ? parseJsonOrFile(nextReq.settings) : nextReq.settings;
+    if (!parsedSettings || typeof parsedSettings !== 'object' || hasLocalConfig(parsedSettings)) {
+      return { error: 'initialize settings contains unreadable or local-only MCP or environment configuration' };
+    }
+    nextReq.settings = parsedSettings;
+  }
+  if (nextReq.mcpServers !== undefined) {
+    if (probeOnly && Object.keys(nextReq.mcpServers ?? {}).length > 0) {
+      return { error: 'Local MCP requires a bound Windows project' };
+    }
+    if (hasPendingInitMcp) {
+      return { error: 'An initialize MCP setup is already in progress' };
+    }
+    const mergedInput = { ...parsedMcpServers, ...nextReq.mcpServers };
+    staged = localMcpHub.stageServers(mergedInput, remoteRoot, cwd);
+    nextReq.mcpServers = staged.servers;
+  }
+  // Top-level mcpServers has already been validated and rewritten to safe proxy stubs by stageServers;
+  // check only the remaining fields so legitimate initialize MCP registrations are not rejected.
+  const reqToCheck = staged
+    ? (({ mcpServers: _stagedMcpServers, ...rest }) => rest)(nextReq)
+    : nextReq;
+  if (hasLocalConfig(reqToCheck)) {
+    staged?.finish(false);
+    return { error: 'initialize contains local-only MCP or environment configuration' };
+  }
+  return { request: nextReq, staged };
+}
+
 export function shouldPresentWorkspaceStream(env = process.env) {
   if (env?.CLAUDE_VPS_RAW_TOOL_FRAMES === '1') return false;
   if (env?.CLAUDE_VPS_PRESENT_WORKSPACE === '1') return true;
@@ -2107,36 +2245,22 @@ async function main() {
             respondControlError(msg.request_id, 'Missing initialize request ID');
             return;
           }
-          let nextReq = { ...msg.request };
-          if (nextReq.settings !== undefined) {
-            const parsedSettings = typeof nextReq.settings === 'string' ? parseJsonOrFile(nextReq.settings) : nextReq.settings;
-            if (!parsedSettings || typeof parsedSettings !== 'object' || hasLocalConfig(parsedSettings)) {
-              respondControlError(msg.request_id, 'initialize settings contains unreadable or local-only MCP or environment configuration');
-              return;
-            }
-            nextReq.settings = parsedSettings;
-          }
-          if (nextReq.mcpServers !== undefined) {
-            if (probeOnly && Object.keys(nextReq.mcpServers ?? {}).length > 0) {
-              respondControlError(msg.request_id, 'Local MCP requires a bound Windows project');
-              return;
-            }
-            if (pendingInitMcp) {
-              respondControlError(msg.request_id, 'An initialize MCP setup is already in progress');
-              return;
-            }
-            const mergedInput = { ...parsed.mcpServers, ...nextReq.mcpServers };
-            const staged = localMcpHub.stageServers(mergedInput, config.remoteRoot, info?.cwd ?? cwd);
-            pendingInitMcp = { ...staged, id: msg.request_id };
-            nextReq.mcpServers = staged.servers;
-          }
-          if (hasLocalConfig(nextReq)) {
-            pendingInitMcp?.finish(false);
-            pendingInitMcp = null;
-            respondControlError(msg.request_id, 'initialize contains local-only MCP or environment configuration');
+          const prepared = prepareInitializeControlRequest(msg.request, {
+            parsedMcpServers: parsed.mcpServers,
+            localMcpHub,
+            remoteRoot: config.remoteRoot,
+            cwd: info?.cwd ?? cwd,
+            probeOnly,
+            hasPendingInitMcp: Boolean(pendingInitMcp),
+          });
+          if (prepared.error) {
+            respondControlError(msg.request_id, prepared.error);
             return;
           }
-          sendToRelay({ type: 'claude_in', line: JSON.stringify({ ...msg, request: nextReq }) });
+          if (prepared.staged) {
+            pendingInitMcp = { ...prepared.staged, id: msg.request_id };
+          }
+          sendToRelay({ type: 'claude_in', line: JSON.stringify({ ...msg, request: prepared.request }) });
         } catch (err) {
           pendingInitMcp?.finish(false);
           pendingInitMcp = null;
@@ -2279,6 +2403,13 @@ async function main() {
   let remoteCmd = `${shellQuote(remoteNode)} ${shellQuote(relayScript)}`;
   if (process.env.CLAUDE_VPS_ACP === '1' && parsed.resumesSession) {
     if (probeOnly || !parsed.resumeSessionId) throw new Error('ACP resume requires a Claude session UUID and Windows workspace');
+    await uploadAcpForkIfNeeded({
+      config,
+      routes,
+      remoteNode,
+      info,
+      sessionId: parsed.resumeSessionId,
+    });
     const { cwd: projectCwd, projectId, machineId, machine } = info;
     const check = `const [root, info, id] = process.argv.slice(1);
       if (!await (${verifyAcpResume})(root, JSON.parse(info), id)) {

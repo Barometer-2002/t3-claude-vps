@@ -3,15 +3,12 @@ import path from 'node:path';
 const WORKSPACE_CMD_PREFIX_RE = /^\s*(?:\/usr\/local\/bin\/|\/[^\s'"]+\/)?windows-workspace\s+/;
 const MAX_REMEMBERED_CALLS = 512;
 const DISABLED_V1_METHODS = new Set([
-  'session/list',
-  'session/load',
-  'session/fork',
   'providers/list',
   'providers/set',
   'providers/disable',
   'logout',
 ]);
-const ALLOWED_V1_SESSION_CAPS = new Set(['additionalDirectories', 'close', 'options', 'resume', 'status', 'systemPrompt', 'title']);
+const ALLOWED_V1_SESSION_CAPS = new Set(['additionalDirectories', 'close', 'delete', 'fork', 'list', 'options', 'resume', 'status', 'systemPrompt', 'title']);
 const FORBIDDEN_EXTRA_ARGS = new Set(['sdk-url', 'mcp-config', 'settings', 'setting-sources', 'plugin-dir', 'plugin-dir-no-mcp', 'project-config-root', 'session-id', 'resume', 'resume-session-at', 'continue', 'fork-session', 'r', 'c']);
 const SESSION_ID_RE = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 const SENSITIVE_ENV_RE = /ANTHROPIC|OPENAI|API[_-]?KEY|TOKEN|SECRET|PASSWORD|CREDENTIAL|BASE_URL|AUTH|CODEXHOST|CLAUDE_CODE|CLAUDE_VPS_|NODE_OPTIONS|NODE_PATH|PYTHONPATH/i;
@@ -404,7 +401,7 @@ export function sanitizeAgentInitializeResponse(msg) {
       acp: false,
     };
   }
-  nextCaps.loadSession = false;
+  nextCaps.loadSession = caps.loadSession === true;
   delete nextCaps.providers;
   if (nextCaps.auth && typeof nextCaps.auth === 'object') {
     const nextAuth = { ...nextCaps.auth };
@@ -429,13 +426,14 @@ export function sanitizeAgentInitializeResponse(msg) {
 function validateAndRewriteSessionSetup(msg) {
   const params = msg.params;
   if (!params || typeof params !== 'object' || Array.isArray(params)) return { error: `Missing ${msg.method} params` };
-  if (msg.method === 'session/resume' && (typeof params.sessionId !== 'string' || !SESSION_ID_RE.test(params.sessionId))) {
-    return { error: 'session/resume requires a Claude session UUID' };
+  if (['session/load', 'session/resume', 'session/fork'].includes(msg.method)
+      && (typeof params.sessionId !== 'string' || !SESSION_ID_RE.test(params.sessionId))) {
+    return { error: `${msg.method} requires a Claude session UUID` };
   }
   if (params.mcpServers !== undefined) {
     if (!Array.isArray(params.mcpServers)) return { error: `${msg.method} mcpServers must be an array` };
     for (const srv of params.mcpServers) {
-      if (!srv || typeof srv !== 'object') return { error: 'Invalid MCP server entry in session/new' };
+      if (!srv || typeof srv !== 'object') return { error: `Invalid MCP server entry in ${msg.method}` };
       if (srv.type === 'sse') return { error: 'SSE MCP transport is unsupported; use Streamable HTTP or stdio' };
       if (srv.type === 'acp') return { error: 'ACP-over-MCP transport is disabled in ACP v1; use Streamable HTTP or stdio' };
       if (srv.type !== undefined && srv.type !== 'http' && srv.type !== 'stdio') {
@@ -571,9 +569,20 @@ export function createAcpStreamTransformer() {
     if (['session/new', 'session/load', 'session/resume', 'session/fork'].includes(msg.method)) {
       const cwd = typeof msg.params?.cwd === 'string' && msg.params.cwd.trim() ? msg.params.cwd.trim() : null;
       if (cwd) {
+        const provisionalSid = (msg.method === 'session/load'
+          || (msg.method === 'session/resume' && msg.params?.replayFrom !== undefined))
+          && typeof msg.params?.sessionId === 'string' && msg.params.sessionId
+          ? msg.params.sessionId
+          : null;
+        const prevCwd = provisionalSid ? sessionCwds.get(provisionalSid) : undefined;
+        const hadPrev = provisionalSid ? sessionCwds.has(provisionalSid) : false;
+        if (provisionalSid) {
+          // Bind before forwarding so session/load history replay formats tool_call cards immediately.
+          sessionCwds.set(provisionalSid, cwd);
+        }
         if (msg.id !== undefined && msg.id !== null) {
           while (pendingSessionCwds.size >= 128) pendingSessionCwds.delete(pendingSessionCwds.keys().next().value);
-          pendingSessionCwds.set(String(msg.id), { cwd, sessionId: msg.params?.sessionId });
+          pendingSessionCwds.set(String(msg.id), { cwd, sessionId: msg.params?.sessionId, provisionalSid, prevCwd, hadPrev });
         }
       }
     }
@@ -604,7 +613,7 @@ export function createAcpStreamTransformer() {
     }
 
     let nextMsg = msg;
-    if (msg.method === 'session/new' || msg.method === 'session/resume') {
+    if (['session/new', 'session/load', 'session/resume', 'session/fork'].includes(msg.method)) {
       const checked = validateAndRewriteSessionSetup(msg);
       if (checked.error) {
         return {
@@ -657,11 +666,16 @@ export function createAcpStreamTransformer() {
 
     // Track sessionId -> cwd from session/new / load / resume / fork responses.
     if (msg.id !== undefined && msg.id !== null && pendingSessionCwds.has(String(msg.id))) {
-      const { cwd, sessionId } = pendingSessionCwds.get(String(msg.id));
+      const { cwd, sessionId, provisionalSid, prevCwd, hadPrev } = pendingSessionCwds.get(String(msg.id));
       pendingSessionCwds.delete(String(msg.id));
-      const sid = msg.result && (msg.result.sessionId ?? sessionId);
-      if (typeof sid === 'string' && sid && cwd) {
-        sessionCwds.set(sid, cwd);
+      if (msg.error && provisionalSid) {
+        if (hadPrev) sessionCwds.set(provisionalSid, prevCwd);
+        else sessionCwds.delete(provisionalSid);
+      } else {
+        const sid = msg.result && (msg.result.sessionId ?? sessionId);
+        if (typeof sid === 'string' && sid && cwd) {
+          sessionCwds.set(sid, cwd);
+        }
       }
       return line;
     }

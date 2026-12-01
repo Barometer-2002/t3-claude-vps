@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
+import { createSessionMirror } from './session-mirror.mjs';
 import { createAcpStreamTransformer, parseWorkspaceCommand } from './workspace-presenter.mjs';
 
 const acpDir = path.dirname(fileURLToPath(import.meta.url));
@@ -157,12 +158,12 @@ export function runAcpSelfTest({ pure = false, env = process.env } = {}) {
       authMethods: [{ id: 'gateway', name: 'Gateway' }],
     },
   })));
-  const capsNarrowedOk = initRespOut.result.agentCapabilities.loadSession === false
+  const capsNarrowedOk = initRespOut.result.agentCapabilities.loadSession === true
     && initRespOut.result.agentCapabilities.mcpCapabilities.sse === false
     && initRespOut.result.agentCapabilities.mcpCapabilities.acp === false
     && !('providers' in initRespOut.result.agentCapabilities)
-    && !('list' in initRespOut.result.agentCapabilities.sessionCapabilities)
-    && !('fork' in initRespOut.result.agentCapabilities.sessionCapabilities)
+    && 'list' in initRespOut.result.agentCapabilities.sessionCapabilities
+    && 'fork' in initRespOut.result.agentCapabilities.sessionCapabilities
     && 'resume' in initRespOut.result.agentCapabilities.sessionCapabilities
     && !('logout' in initRespOut.result.agentCapabilities.auth)
     && Array.isArray(initRespOut.result.authMethods) && initRespOut.result.authMethods.length === 0;
@@ -202,11 +203,39 @@ export function runAcpSelfTest({ pure = false, env = process.env } = {}) {
     && resumed.getSessionCwd(resumeId) === resumeRequest.params.cwd
     && invalidResume.forwardLine === null && JSON.parse(invalidResume.immediateReply)?.error?.code === -32602;
 
+  const loadReplayTx = createAcpStreamTransformer();
+  const loadId = 'fedcba98-7654-4321-89ab-cdef01234567';
+  const loadForwarded = loadReplayTx.processClientLine(JSON.stringify({
+    jsonrpc: '2.0',
+    id: 20,
+    method: 'session/load',
+    params: { sessionId: loadId, cwd: 'C:\\example\\repo', mcpServers: [] },
+  }));
+  const loadBoundEarly = loadReplayTx.getSessionCwd(loadId) === 'C:\\example\\repo';
+  const replayedTool = JSON.parse(loadReplayTx.transformAgentToClient(JSON.stringify({
+    jsonrpc: '2.0',
+    method: 'session/update',
+    params: {
+      sessionId: loadId,
+      update: {
+        sessionUpdate: 'tool_call',
+        toolCallId: 'tc-replay-1',
+        title: 'Bash',
+        kind: 'execute',
+        rawInput: { command: `/mock/windows-workspace '{"action":"read","path":"src/main.ts"}'` },
+      },
+    },
+  })))?.params?.update;
+  const loadOk = loadForwarded.forwardLine !== null
+    && loadBoundEarly
+    && replayedTool?.kind === 'read'
+    && replayedTool?.locations?.[0]?.path === 'C:\\example\\repo\\src\\main.ts';
+
   const shimExe = defaultShimExePath(env);
   const agentEntry = resolveUpstreamAgentEntry(env);
   const shimPresent = existsSync(shimExe);
   const agentEntryPresent = existsSync(agentEntry);
-  const ok = initSanitizedOk && toolCallOk && permissionPreviewOk && passthroughOk && capsNarrowedOk && sseBlockedOk && deliveryOk && resumeOk && (pure || (shimPresent && agentEntryPresent));
+  const ok = initSanitizedOk && toolCallOk && permissionPreviewOk && passthroughOk && capsNarrowedOk && sseBlockedOk && deliveryOk && resumeOk && loadOk && (pure || (shimPresent && agentEntryPresent));
 
   return {
     ok,
@@ -221,11 +250,12 @@ export function runAcpSelfTest({ pure = false, env = process.env } = {}) {
     sseBlockedOk,
     deliveryOk,
     resumeOk,
+    loadOk,
     ...(pure ? {} : { shimPresent, agentEntryPresent }),
   };
 }
 
-function main() {
+async function main() {
   const args = process.argv.slice(2);
   if (args.includes('--self-test')) {
     const result = runAcpSelfTest({ pure: args.includes('--pure') });
@@ -250,36 +280,134 @@ function main() {
     process.exit(1);
   }
 
+  const mirror = createSessionMirror();
+  await mirror.ensureDirs();
   const transformer = createAcpStreamTransformer();
+  const pendingMirrorOps = new Map();
   const child = spawn(process.execPath, [agentEntry, ...args], {
     env: {
       ...process.env,
       CLAUDE_CODE_EXECUTABLE: shimExe,
       CLAUDE_AGENT_ACP_PROTOCOL: 'v1',
       CLAUDE_VPS_ACP: '1',
+      CLAUDE_CONFIG_DIR: mirror.mirrorDir,
+      CLAUDE_VPS_ACP_MIRROR_DIR: mirror.mirrorDir,
     },
     windowsHide: true,
     stdio: ['pipe', 'pipe', 'inherit'],
   });
 
-  const stdinRl = createInterface({ input: process.stdin, crlfDelay: Infinity });
-  stdinRl.on('line', line => {
+  let inboundQueue = Promise.resolve();
+  let outboundQueue = Promise.resolve();
+
+  async function handleClientLine(line) {
     const result = transformer.processClientLine(line);
     if (result.immediateReply) {
       process.stdout.write(`${result.immediateReply}\n`);
+      return;
     }
-    if (result.forwardLine !== null && child.stdin?.writable) {
+    if (result.forwardLine === null) return;
+
+    let msg = null;
+    try {
+      msg = JSON.parse(result.forwardLine);
+    } catch {}
+
+    if (msg && typeof msg === 'object' && typeof msg.method === 'string') {
+      const cwd = typeof msg.params?.cwd === 'string' && msg.params.cwd.trim() ? msg.params.cwd.trim() : null;
+      const reqId = msg.id !== undefined && msg.id !== null ? String(msg.id) : null;
+      try {
+        if (msg.method === 'session/list') {
+          if (msg.params?.cwd !== undefined && typeof msg.params.cwd !== 'string') {
+            if (reqId !== null) {
+              process.stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: msg.id, error: { code: -32602, message: 'session/list cwd must be a string' } })}\n`);
+            }
+            return;
+          }
+          if (cwd) {
+            await mirror.syncSessionList(cwd);
+          }
+        } else if (['session/load', 'session/resume', 'session/fork'].includes(msg.method)) {
+          await mirror.ensureFullSession(msg.params?.sessionId, cwd);
+          if (reqId !== null && msg.method === 'session/fork') {
+            pendingMirrorOps.set(reqId, { op: 'fork', cwd });
+          }
+        } else if (msg.method === 'session/new' && reqId !== null) {
+          pendingMirrorOps.set(reqId, { op: 'new', cwd });
+        } else if (msg.method === 'session/delete' && reqId !== null) {
+          pendingMirrorOps.set(reqId, {
+            op: 'delete',
+            sessionId: msg.params?.sessionId,
+            cwd: cwd || transformer.getSessionCwd(msg.params?.sessionId),
+          });
+        } else if (msg.method === 'session/set_title' && reqId !== null) {
+          pendingMirrorOps.set(reqId, {
+            op: 'retitle',
+            sessionId: msg.params?.sessionId,
+            title: msg.params?.title,
+            cwd: cwd || transformer.getSessionCwd(msg.params?.sessionId),
+          });
+        }
+      } catch (err) {
+        if (reqId !== null) {
+          pendingMirrorOps.delete(reqId);
+          process.stdout.write(`${JSON.stringify({
+            jsonrpc: '2.0',
+            id: msg.id,
+            error: { code: -32603, message: err?.message ?? 'Session mirror synchronization failed' },
+          })}\n`);
+        }
+        return;
+      }
+    }
+
+    if (child.stdin?.writable) {
       child.stdin.write(`${result.forwardLine}\n`);
     }
+  }
+
+  async function handleAgentLine(line) {
+    let parsed = null;
+    try {
+      parsed = JSON.parse(line);
+    } catch {}
+    if (parsed && typeof parsed === 'object' && parsed.id !== undefined && parsed.id !== null) {
+      const reqId = String(parsed.id);
+      if (pendingMirrorOps.has(reqId)) {
+        const pending = pendingMirrorOps.get(reqId);
+        pendingMirrorOps.delete(reqId);
+        if (!parsed.error) {
+          try {
+            if (pending.op === 'delete') {
+              await mirror.deleteRemoteSession(pending.sessionId, pending.cwd);
+            } else if (pending.op === 'retitle') {
+              await mirror.retitleRemoteSession(pending.sessionId, pending.title, pending.cwd);
+            } else if ((pending.op === 'fork' || pending.op === 'new') && typeof parsed.result?.sessionId === 'string') {
+              await mirror.registerSessionLocal(parsed.result.sessionId, pending.cwd);
+            }
+          } catch (err) {
+            process.stderr.write(`Session mirror post-sync warning (${pending.op}): ${err?.message ?? err}\n`);
+          }
+        }
+      }
+    }
+    const out = transformer.transformAgentToClient(line);
+    process.stdout.write(`${out}\n`);
+  }
+
+  const stdinRl = createInterface({ input: process.stdin, crlfDelay: Infinity });
+  stdinRl.on('line', line => {
+    inboundQueue = inboundQueue.catch(() => {}).then(() => handleClientLine(line));
   });
   stdinRl.on('close', () => {
-    try { child.stdin?.end(); } catch {}
+    inboundQueue.catch(() => {}).finally(() => {
+      try { child.stdin?.end(); } catch {}
+    });
   });
 
   const stdoutRl = createInterface({ input: child.stdout, crlfDelay: Infinity });
   stdoutRl.on('line', line => {
-    const out = transformer.transformAgentToClient(line);
-    process.stdout.write(`${out}\n`);
+    outboundQueue = outboundQueue.catch(() => {}).then(() => handleAgentLine(line));
   });
 
   child.stdin.on('error', () => {});
@@ -297,8 +425,10 @@ function main() {
   child.on('close', (code, signal) => {
     stdinRl.close();
     stdoutRl.close();
-    if (signal) process.exit(130);
-    process.exit(code ?? 0);
+    outboundQueue.catch(() => {}).finally(() => {
+      if (signal) process.exit(130);
+      process.exit(code ?? 0);
+    });
   });
 }
 
