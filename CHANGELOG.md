@@ -2,6 +2,12 @@
 
 本 fork 的发行记录从 1.0.0 开始。文末保留上游基线及此前的发布历史。当前安装与兼容范围以 [安装指南](docs/SETUP.md) 和 [Fork 说明](docs/FORK_CHANGES.md) 为准。
 
+## 1.2.0 · 2026-12-01
+
+- **ACP v1 完整会话管理与双向隔离镜像**：新增 [本地会话镜像](acp/session-mirror.mjs) 与 [远端镜像脚本](remote/acp-session-mirror.mjs)，通过独立 `CLAUDE_CONFIG_DIR` 与按需单次 SSH 增量同步支持 `session/list`、`session/load`（支持历史 `windows-workspace` 工具卡片重放）、`session/fork`（分叉首次 `--resume` 自动安全回传 VPS）、`session/set_title` 与 `session/delete`；保持严格工作区身份校验与 `O_NOFOLLOW` 边界，不暴露其他 Windows 项目或 VPS 本机历史。
+- **文档全面重写与四种接入对比**：新增 [四种接入方式全量对比](docs/COMPARISON.md)，系统对比 T3 原生接入、T3 + `Claude VPS`、T3 + ACP 与 ACP 本身的功能覆盖与宿主边界；全面更新 `README.md` 与 `docs/*.md`，在首页内置 AI Agent 自动引导安装提示词并重绘双栏分层架构图 [docs/assets/t3-architecture.svg](docs/assets/t3-architecture.svg)。
+- **ACP `initialize` 校验修复**：调整 `shim/claude-vps-shim.mjs` 中 `prepareInitializeControlRequest` 对已暂存顶层 `mcpServers` 的检查顺序，保留嵌套 `settings`/环境变量隔离，修复 T3 Code 下 `acpRegistry` 创建会话拦截本地 MCP 传递的错误。
+
 ## 1.1.2 · 2026-12-01
 
 - 技能等能力的 YAML 元数据无效时仅跳过该能力并报告路径；显式调用错误能力时阻断，项目规则和权限错误仍保持阻断。
