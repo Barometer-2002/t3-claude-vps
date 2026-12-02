@@ -1,71 +1,23 @@
 #!/usr/bin/env python3
 """Structured Windows workspace operations over the existing SSH bridge."""
-import base64, json, os, subprocess, sys, socket
-import importlib.util
+import base64, importlib.util, json, os, subprocess, sys
 from pathlib import Path
 from bridge_paths import ROOT, CONFIG
-
-# Process handles and log locations matter to the runner, not to the model.
-# The desktop review card keeps the full diff; replies carry line counts only.
-NOISE = {'runnerPid', 'runnerToken', 'childPid', 'logRetention', 'logs', 'bridge', 'projectId', 'changeId'}
-def compact(value):
-    if isinstance(value, list):
-        return [compact(item) for item in value]
-    if not isinstance(value, dict):
-        return value
-    out = {key: compact(item) for key, item in value.items() if key not in NOISE}
-    change = out.get('change')
-    if isinstance(change, dict) and isinstance(change.get('unifiedDiff'), str):
-        lines = change.pop('unifiedDiff').split('\n')
-        change['added'] = sum(1 for line in lines if line.startswith('+') and not line.startswith('+++'))
-        change['removed'] = sum(1 for line in lines if line.startswith('-') and not line.startswith('---'))
-    return out
-
-def socket_request(endpoint, request, internal):
-    # Collect each chunk once; repeated bytes concatenation copies the entire
-    # accumulated attachment for every packet. Never replay an uncertain RPC.
-    payload={'sessionId':os.environ.get('WINDOWS_BRIDGE_SESSION'),'token':os.environ.get('WINDOWS_TOOL_TOKEN'),'request':request,'internal':internal}
-    with socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as connection:
-        connection.settimeout(115);connection.connect(endpoint)
-        connection.sendall((json.dumps(payload,ensure_ascii=False)+'\n').encode('utf8'))
-        chunks=[];size=0
-        while True:
-            chunk=connection.recv(65536)
-            if not chunk:raise RuntimeError('Tool channel closed; outcome unknown, no fallback or replay was submitted')
-            size+=len(chunk)
-            if size>48*1024*1024:raise ValueError('Tool response exceeds 48 MiB')
-            chunks.append(chunk)
-            if b'\n' in chunk:break
-    reply=json.loads(b''.join(chunks).split(b'\n',1)[0])
-    if not reply.get('ok'):raise RuntimeError(json.dumps(reply.get('error')))
-    return reply['value']
+import bridge_socket
 
 internal = len(sys.argv) == 3 and sys.argv[1] == '--internal'
 if not internal and (len(sys.argv) < 2 or sys.argv[1] in ('--help', '-h')):
     print('Usage: windows-workspace \'{"action":"info"}\'\nActions: info/read/list/search/write/edit/run/job/jobs/artifact/media/agent. search: path+pattern returns a saved searchId; continue at nextOffset with searchId, offset and limit (bytes), without rerunning. JSON must be one single-quoted argument. For an apostrophe inside JSON use \\u0027. run: script or executable+args, requestId, waitMs<=30000, artifacts[]. job: requestId, operation=status|cancel|output|reclaim, waitMs; reclaim of a launched job requires confirmedNoDescendants=true after inspecting its entire process tree. Output reads accept stream=stdout|stderr, offset (bytes), limit=4..65536, segment=0|1, encoding=utf-8|base64 and optional segmentId; use nextOffset to continue without rerunning. media: path for image/PDF transfer or video file information; media does not process video/audio; use local programs via run. write/edit require expectedHash from read; new files use absent. agent: argv is the official CodexHost CLI argument array.')
     sys.exit(0 if len(sys.argv) == 2 else 2)
 try:
-    parser_spec=importlib.util.spec_from_file_location('workspace_request',str(ROOT/'workspace-request.py'))
-    parser_module=importlib.util.module_from_spec(parser_spec);parser_spec.loader.exec_module(parser_module)
     if internal:
         raw_internal = sys.stdin.read() if sys.argv[2] == '-' else sys.argv[2]
-        request = parser_module.validate(json.loads(raw_internal), internal=True)
+        request = bridge_socket.validate_request(json.loads(raw_internal), internal=True)
     else:
-        request = parser_module.parse(sys.argv[1:])
+        request = bridge_socket.parse_cli_argv(sys.argv[1:])
     if not isinstance(request, dict):
         raise ValueError('Expected a JSON object')
-    cwd = os.environ.get('WINDOWS_PROJECT_CWD')
-    project_id = os.environ.get('WINDOWS_PROJECT_ID')
-    if not cwd:
-        mapping = json.loads((Path.cwd() / '.windows-project.json').read_text(encoding='utf8'))
-        cwd, project_id = mapping['localCwd'], mapping.get('projectId')
-    if not project_id and not internal:
-        raise ValueError('Workspace identity is missing; reopen the project through CodexHost')
-    for name, value in [('cwd', cwd), ('projectId', project_id), ('sessionId', os.environ.get('WINDOWS_BRIDGE_SESSION'))]:
-        if name in request and request[name] != value:
-            raise ValueError('The request cannot override the bound ' + name)
-        if value:
-            request[name] = value
+    bridge_socket.bind_request(request, internal=internal)
     media = request.get('action') == 'media'
     if media:
         request['action']='media-export'
@@ -75,17 +27,18 @@ try:
     endpoint=os.environ.get('WINDOWS_TOOL_SOCKET')
     if endpoint:
         # Once submitted, an uncertain socket result never falls back to SSH.
-        if media:request['knownHashes']=module.known_hashes(request.get('path'))
-        value=socket_request(endpoint,request,internal)
+        media_key = f"{request.get('path')}#pages={request['pages']}" if media and request.get('pages') else request.get('path')
+        if media:request['knownHashes']=module.known_hashes(media_key)
+        value=bridge_socket.socket_request(endpoint,request,internal=internal)
         if media:
-            try:value=module.materialize(value,key=request.get('path'))
+            try:value=module.materialize(value,key=media_key)
             except module.CacheMiss:
                 if not request.get('knownHashes'):raise
                 # A verified cache miss may repeat only this read-only export.
                 # Tool failures, EOF and writes/runs never take this path.
                 request.pop('knownHashes')
-                value=module.materialize(socket_request(endpoint,request,internal),key=request.get('path'))
-        print(json.dumps(value if internal else compact(value),ensure_ascii=False));sys.exit(0)
+                value=module.materialize(bridge_socket.socket_request(endpoint,request,internal=internal),key=media_key)
+        print(json.dumps(value if internal else bridge_socket.compact(value),ensure_ascii=False));sys.exit(0)
     if not CONFIG.get('legacy',{}).get('enabled'):raise RuntimeError('No duplex tool channel; reopen this session through the configured desktop plugin')
     encoded = base64.b64encode(json.dumps(request, ensure_ascii=False).encode('utf8')).decode()
     script = "& '"+CONFIG['legacy']['windowsNode'].replace("'","''")+"' (Join-Path $env:USERPROFILE '.codexhost/plugins/claude-vps/runtime/workspace-runtime.mjs') " + ('--control ' if internal or media else '') + "'" + encoded + "'\n"

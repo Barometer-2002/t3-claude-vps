@@ -76,10 +76,11 @@ export async function defaultLoadBridgeContext() {
   }
   if (manifest.id !== 'claude-vps' || manifest.adapterApiVersion !== 1) return null;
   const runtimeDir = path.join(pluginRoot, 'runtime');
-  const [cfgMod, routesMod, wsMod] = await Promise.all([
+  const [cfgMod, routesMod, wsMod, muxMod] = await Promise.all([
     import(pathToFileURL(path.join(runtimeDir, 'bridge-config.mjs')).href),
     import(pathToFileURL(path.join(runtimeDir, 'ssh-routes.mjs')).href),
     import(pathToFileURL(path.join(runtimeDir, 'workspace-runtime.mjs')).href),
+    import(pathToFileURL(path.join(runtimeDir, 'ssh-mux.mjs')).href).catch(() => null),
   ]);
   let config;
   try {
@@ -91,51 +92,81 @@ export async function defaultLoadBridgeContext() {
   return {
     config,
     SshRoutes: routesMod.SshRoutes,
+    classifySshFailure: routesMod.classifySshFailure,
     projectInfo: wsMod.projectInfo,
+    trySpawnViaMux: muxMod?.trySpawnViaMux ?? null,
   };
 }
 
+const READ_ONLY_MIRROR_OPS = new Set(['list', 'fetch']);
+
 export async function defaultRunRemoteOp(bridge, op, payload) {
-  const { config, SshRoutes } = bridge;
+  const { config, SshRoutes, classifySshFailure, trySpawnViaMux } = bridge;
   const routes = new SshRoutes(config);
   const remoteNode = config.remoteNodeExecutable || 'node';
   const mirrorScript = `${config.remoteRoot}/acp-session-mirror.mjs`;
   const remoteCmd = `${shellQuote(remoteNode)} ${shellQuote(mirrorScript)} ${shellQuote(op)}`;
   const body = JSON.stringify(payload);
+  const readOnly = READ_ONLY_MIRROR_OPS.has(op);
 
-  return routes.firstAvailable(route => new Promise((resolve, reject) => {
-    const sshArgs = route.args(remoteCmd, { connectTimeout: 12, keepAlive: false });
-    const child = spawn(config.sshExecutable, sshArgs, {
-      windowsHide: true,
-      stdio: ['pipe', 'pipe', 'pipe'],
-    });
+  const runOnChild = child => new Promise((resolve, reject) => {
     let stdout = '';
     let stderr = '';
+    let dispatched = false;
     const timer = setTimeout(() => {
       try { child.kill(); } catch {}
-      reject(Object.assign(new Error(`SSH mirror ${op} timed out`), { code: 'HANDSHAKE_TIMEOUT' }));
+      reject(Object.assign(new Error(`SSH mirror ${op} timed out${dispatched ? '; remote outcome is unknown and was not replayed' : ''}`), {
+        code: dispatched ? 'OUTCOME_UNKNOWN' : 'HANDSHAKE_TIMEOUT',
+        notDispatched: !dispatched,
+      }));
     }, SSH_TIMEOUT_MS);
 
     child.stdout.on('data', d => { stdout += d.toString('utf8'); });
     child.stderr.on('data', d => { stderr += d.toString('utf8'); });
     child.on('error', err => {
       clearTimeout(timer);
-      reject(err);
+      reject(Object.assign(err, { notDispatched: !child.pid }));
     });
     child.on('close', code => {
       clearTimeout(timer);
       if (code !== 0) {
-        reject(new Error(stderr.trim() || `Remote mirror ${op} failed with exit code ${code}`));
+        const sshFailure = typeof classifySshFailure === 'function' ? classifySshFailure(stderr) : null;
+        reject(Object.assign(new Error(stderr.trim() || `Remote mirror ${op} failed with exit code ${code}`), {
+          sshFailure,
+          notDispatched: !dispatched,
+        }));
         return;
       }
       try {
         resolve(JSON.parse(stdout.trim()));
       } catch (err) {
-        reject(new Error(`Invalid JSON from remote mirror ${op}: ${err.message}`));
+        reject(Object.assign(new Error(`Invalid JSON from remote mirror ${op}: ${err.message}`), {
+          notDispatched: false,
+        }));
       }
     });
+    dispatched = true;
+    child.stdin.on('error', () => {});
     child.stdin.end(body, 'utf8');
-  }));
+  });
+
+  if (typeof trySpawnViaMux === 'function') {
+    // trySpawnViaMux returns null ONLY when confirmed not dispatched;
+    // uncertain open errors propagate so mutating ops are never silently replayed.
+    const muxChild = await trySpawnViaMux(config, remoteCmd, { stdinClosed: false, timeoutMs: SSH_TIMEOUT_MS });
+    if (muxChild) {
+      return runOnChild(muxChild);
+    }
+  }
+
+  return routes.firstAvailable(route => {
+    const sshArgs = route.args(remoteCmd, { connectTimeout: 12, keepAlive: false });
+    const child = spawn(config.sshExecutable, sshArgs, {
+      windowsHide: true,
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    return runOnChild(child);
+  }, err => readOnly || err?.notDispatched === true || err?.code === 'ROUTE_HELPER_UNAVAILABLE');
 }
 
 export function resolveMirrorDir() {

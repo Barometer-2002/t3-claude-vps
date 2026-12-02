@@ -552,6 +552,32 @@ export function enhanceAcpToolCall(toolCall, sessionCwd, rememberedCommands, { s
   };
 }
 
+export function typedRpcId(id) {
+  if (typeof id === 'string') return `s:${id}`;
+  if (typeof id === 'number' && Number.isFinite(id)) return `n:${id}`;
+  return null;
+}
+
+export function isJsonRpcResponse(msg) {
+  if (!msg || typeof msg !== 'object' || Array.isArray(msg)) return false;
+  if (msg.jsonrpc !== '2.0') return false;
+  if (Object.hasOwn(msg, 'method')) return false;
+  if (typedRpcId(msg.id) === null) return false;
+  const hasResult = Object.hasOwn(msg, 'result');
+  const hasError = Object.hasOwn(msg, 'error');
+  if (hasResult === hasError) return false;
+  if (hasError && (
+    !msg.error
+    || typeof msg.error !== 'object'
+    || Array.isArray(msg.error)
+    || !Number.isInteger(msg.error.code)
+    || typeof msg.error.message !== 'string'
+  )) {
+    return false;
+  }
+  return true;
+}
+
 export function createAcpStreamTransformer() {
   const pendingSessionCwds = new Map();
   const pendingInitializeIds = new Set();
@@ -560,9 +586,10 @@ export function createAcpStreamTransformer() {
 
   function trackClientMessage(msg) {
     if (msg.method === 'initialize') {
-      if (msg.id !== undefined && msg.id !== null) {
+      const reqId = typedRpcId(msg.id);
+      if (reqId !== null) {
         while (pendingInitializeIds.size >= 32) pendingInitializeIds.delete(pendingInitializeIds.keys().next().value);
-        pendingInitializeIds.add(String(msg.id));
+        pendingInitializeIds.add(reqId);
       }
       return sanitizeClientInitializeRequest(msg);
     }
@@ -580,9 +607,10 @@ export function createAcpStreamTransformer() {
           // Bind before forwarding so session/load history replay formats tool_call cards immediately.
           sessionCwds.set(provisionalSid, cwd);
         }
-        if (msg.id !== undefined && msg.id !== null) {
+        const reqId = typedRpcId(msg.id);
+        if (reqId !== null) {
           while (pendingSessionCwds.size >= 128) pendingSessionCwds.delete(pendingSessionCwds.keys().next().value);
-          pendingSessionCwds.set(String(msg.id), { cwd, sessionId: msg.params?.sessionId, provisionalSid, prevCwd, hadPrev });
+          pendingSessionCwds.set(reqId, { cwd, sessionId: msg.params?.sessionId, provisionalSid, prevCwd, hadPrev });
         }
       }
     }
@@ -658,16 +686,17 @@ export function createAcpStreamTransformer() {
     }
     if (!msg || typeof msg !== 'object') return line;
 
-    if (msg.id !== undefined && msg.id !== null && pendingInitializeIds.has(String(msg.id))) {
-      pendingInitializeIds.delete(String(msg.id));
+    const responseId = isJsonRpcResponse(msg) ? typedRpcId(msg.id) : null;
+    if (responseId !== null && pendingInitializeIds.has(responseId)) {
+      pendingInitializeIds.delete(responseId);
       const narrowed = sanitizeAgentInitializeResponse(msg);
       return narrowed === msg ? line : JSON.stringify(narrowed);
     }
 
     // Track sessionId -> cwd from session/new / load / resume / fork responses.
-    if (msg.id !== undefined && msg.id !== null && pendingSessionCwds.has(String(msg.id))) {
-      const { cwd, sessionId, provisionalSid, prevCwd, hadPrev } = pendingSessionCwds.get(String(msg.id));
-      pendingSessionCwds.delete(String(msg.id));
+    if (responseId !== null && pendingSessionCwds.has(responseId)) {
+      const { cwd, sessionId, provisionalSid, prevCwd, hadPrev } = pendingSessionCwds.get(responseId);
+      pendingSessionCwds.delete(responseId);
       if (msg.error && provisionalSid) {
         if (hadPrev) sessionCwds.set(provisionalSid, prevCwd);
         else sessionCwds.delete(provisionalSid);

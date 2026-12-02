@@ -8,9 +8,23 @@ import { createInterface } from 'node:readline';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { LocalMcpHub } from './http-mcp-client.mjs';
 import { inspectBridge } from './bridge-installation.mjs';
-import { evaluateLocalMcpToolCall, parseT3McpPolicy, resolveLocalMcpTool } from './mcp-policy.mjs';
-import { createWorkspaceStreamPresenter, parseApprovedWorkspaceCommand } from './stream-presenter.mjs';
-export { parseApprovedWorkspaceCommand };
+import { evaluateLocalMcpToolCall, parseT3McpPolicy, resolveLocalMcpTool, validateLocalMcpServerConfig } from './mcp-policy.mjs';
+import { createWorkspaceStreamPresenter, parseApprovedWorkspaceCommand, parseStructuredWorkspaceTool } from './stream-presenter.mjs';
+export { parseApprovedWorkspaceCommand, parseStructuredWorkspaceTool };
+
+const RESERVED_WORKSPACE_MCP_NAMES = new Set(['windows-workspace', 'windows_workspace']);
+
+export function shouldEnableStructuredWorkspaceMcp(env = process.env) {
+  const raw = typeof env?.CLAUDE_VPS_WORKSPACE_MCP === 'string' ? env.CLAUDE_VPS_WORKSPACE_MCP.trim() : '';
+  if (raw === '0') return false;
+  if (raw === '1') return true;
+  if (env?.CLAUDE_VPS_ACP === '1') return false;
+  return true;
+}
+
+function isReservedWorkspaceMcpName(name) {
+  return typeof name === 'string' && RESERVED_WORKSPACE_MCP_NAMES.has(name.trim().toLowerCase());
+}
 export function standaloneClient(env = process.env, {t3Mcp = false} = {}) {
   if (env.CLAUDE_VPS_ACP === '1') return 'acp';
   if (env.CLAUDE_VPS_CLIENT === 't3' || env.T3CODE_THREAD_ID || t3Mcp) return 't3';
@@ -60,13 +74,217 @@ function parseJsonOrFile(value) {
   }
   try {
     if (existsSync(trimmed)) {
-      const parsed = JSON.parse(readFileSync(trimmed, 'utf8'));
+      const parsed = JSON.parse(readFileSync(trimmed, 'utf8').replace(/^\uFEFF/, ''));
       return parsed && typeof parsed === 'object' ? parsed : null;
     }
   } catch {
     return null;
   }
   return null;
+}
+
+function extractMcpServersMap(parsed) {
+  if (
+    !parsed
+    || typeof parsed !== 'object'
+    || Array.isArray(parsed)
+    || Object.keys(parsed).some(key => key !== 'mcpServers')
+    || (Object.hasOwn(parsed, 'mcpServers') && (!parsed.mcpServers || typeof parsed.mcpServers !== 'object' || Array.isArray(parsed.mcpServers)))
+  ) {
+    return null;
+  }
+  return parsed.mcpServers ?? {};
+}
+
+const FORBIDDEN_MAP_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+function resolveBaseHome(env = process.env, { homeDir = os.homedir() } = {}) {
+  return (typeof env?.USERPROFILE === 'string' && env.USERPROFILE.trim())
+    || (typeof env?.HOME === 'string' && env.HOME.trim())
+    || homeDir;
+}
+
+function normalizeProjectKey(value) {
+  if (typeof value !== 'string' || !value.trim()) return '';
+  let resolved;
+  const trimmed = value.trim();
+  try {
+    resolved = existsSync(trimmed) ? realpathSync.native(trimmed) : path.resolve(trimmed);
+  } catch {
+    resolved = path.resolve(trimmed);
+  }
+  const normalized = resolved.replace(/\//g, path.sep);
+  const stripped = normalized.length > 3 ? normalized.replace(/[\\/]+$/, '') : normalized;
+  return process.platform === 'win32' ? stripped.toLowerCase() : stripped;
+}
+
+export function resolveLocalMcpConfigPath(env = process.env, { homeDir = os.homedir() } = {}) {
+  const explicit = typeof env?.CLAUDE_VPS_LOCAL_MCP_CONFIG === 'string'
+    ? env.CLAUDE_VPS_LOCAL_MCP_CONFIG.trim()
+    : '';
+  if (explicit) {
+    return { path: path.resolve(explicit), explicit: true };
+  }
+  return {
+    path: path.join(path.resolve(resolveBaseHome(env, { homeDir })), '.claude-vps', 'mcp-servers.json'),
+    explicit: false,
+  };
+}
+
+export function resolveClaudeJsonPath(env = process.env, { homeDir = os.homedir() } = {}) {
+  return path.join(path.resolve(resolveBaseHome(env, { homeDir })), '.claude.json');
+}
+
+export function shouldImportClaudeMcp(env = process.env, { explicitOverride = false } = {}) {
+  const raw = typeof env?.CLAUDE_VPS_IMPORT_CLAUDE_MCP === 'string' ? env.CLAUDE_VPS_IMPORT_CLAUDE_MCP.trim() : '';
+  if (raw === '0') return false;
+  if (raw === '1') return true;
+  return !explicitOverride;
+}
+
+function isDisabledOverrideEntry(entry) {
+  return entry === null
+    || (Boolean(entry) && typeof entry === 'object' && !Array.isArray(entry) && entry.disabled === true);
+}
+
+export function loadLocalMcpConfigWithDetails(env = process.env, options = {}) {
+  const { path: filePath, explicit } = resolveLocalMcpConfigPath(env, options);
+  const claudeJsonPath = resolveClaudeJsonPath(env, options);
+  const importClaude = shouldImportClaudeMcp(env, { explicitOverride: explicit });
+  const workspaceMcpEnabled = shouldEnableStructuredWorkspaceMcp(env);
+  const validated = Object.create(null);
+  const sources = Object.create(null);
+  const skipped = [];
+
+  const registerImportedServer = (name, entry, sourceLabel) => {
+    if (FORBIDDEN_MAP_KEYS.has(name)) return;
+    if (isDisabledOverrideEntry(entry)) {
+      delete validated[name];
+      delete sources[name];
+      skipped.push({ name, source: sourceLabel, reason: 'disabled' });
+      return;
+    }
+    const check = validateLocalMcpServerConfig(name, entry);
+    if (!check.ok) {
+      skipped.push({ name, source: sourceLabel, reason: check.error });
+      return;
+    }
+    if (check.kind === 'sdk') {
+      skipped.push({ name, source: sourceLabel, reason: 'type "sdk" cannot be imported from ~/.claude.json' });
+      return;
+    }
+    if (workspaceMcpEnabled && isReservedWorkspaceMcpName(name)) {
+      skipped.push({ name, source: sourceLabel, reason: 'reserved built-in workspace MCP server name' });
+      return;
+    }
+    validated[name] = entry;
+    sources[name] = sourceLabel;
+  };
+
+  const claudeJsonExists = importClaude && existsSync(claudeJsonPath);
+  if (claudeJsonExists) {
+    let claudeParsed = null;
+    try {
+      const raw = readFileSync(claudeJsonPath, 'utf8').replace(/^\uFEFF/, '');
+      claudeParsed = JSON.parse(raw);
+    } catch {
+      skipped.push({ name: '<claude.json>', source: 'claude.json', reason: 'unreadable or invalid JSON' });
+    }
+    if (claudeParsed && typeof claudeParsed === 'object' && !Array.isArray(claudeParsed)) {
+      if (claudeParsed.mcpServers && typeof claudeParsed.mcpServers === 'object' && !Array.isArray(claudeParsed.mcpServers)) {
+        for (const [name, entry] of Object.entries(claudeParsed.mcpServers)) {
+          registerImportedServer(name, entry, 'claude.json');
+        }
+      }
+      const targetKey = normalizeProjectKey(options.cwd ?? '');
+      if (targetKey && claudeParsed.projects && typeof claudeParsed.projects === 'object' && !Array.isArray(claudeParsed.projects)) {
+        for (const [projPath, projCfg] of Object.entries(claudeParsed.projects)) {
+          if (!projCfg || typeof projCfg !== 'object' || Array.isArray(projCfg)) continue;
+          if (normalizeProjectKey(projPath) !== targetKey) continue;
+          if (projCfg.mcpServers && typeof projCfg.mcpServers === 'object' && !Array.isArray(projCfg.mcpServers)) {
+            for (const [name, entry] of Object.entries(projCfg.mcpServers)) {
+              registerImportedServer(name, entry, 'claude.json (project)');
+            }
+          }
+          if (Array.isArray(projCfg.disabledMcpServers)) {
+            for (const disabledName of projCfg.disabledMcpServers) {
+              if (typeof disabledName === 'string' && Object.hasOwn(validated, disabledName)) {
+                delete validated[disabledName];
+                delete sources[disabledName];
+                skipped.push({ name: disabledName, source: 'claude.json (project)', reason: 'disabled in project config' });
+              }
+            }
+          }
+          break;
+        }
+      }
+    }
+  }
+
+  const configExists = existsSync(filePath);
+  if (!configExists) {
+    if (explicit) {
+      throw new Error(`CLAUDE_VPS_LOCAL_MCP_CONFIG does not exist: ${filePath}`);
+    }
+    return {
+      servers: { ...validated },
+      sources: { ...sources },
+      skipped,
+      configPath: filePath,
+      configExists: false,
+      claudeJsonPath,
+      claudeJsonExists,
+      explicit,
+    };
+  }
+  let parsed;
+  try {
+    const raw = readFileSync(filePath, 'utf8').replace(/^\uFEFF/, '');
+    parsed = JSON.parse(raw);
+  } catch (err) {
+    throw new Error(`Failed to read local MCP config (${filePath}): ${err?.message ?? 'invalid JSON'}`);
+  }
+  const servers = extractMcpServersMap(parsed);
+  if (!servers) {
+    throw new Error(`Local MCP config (${filePath}) must be a JSON object with an optional "mcpServers" object`);
+  }
+  for (const [name, entry] of Object.entries(servers)) {
+    if (FORBIDDEN_MAP_KEYS.has(name)) {
+      throw new Error(`Invalid entry in local MCP config (${filePath}): Invalid MCP server name "${name}"`);
+    }
+    if (isDisabledOverrideEntry(entry)) {
+      delete validated[name];
+      delete sources[name];
+      skipped.push({ name, source: 'claude-vps', reason: 'disabled by override' });
+      continue;
+    }
+    const check = validateLocalMcpServerConfig(name, entry);
+    if (!check.ok) {
+      throw new Error(`Invalid entry in local MCP config (${filePath}): ${check.error}`);
+    }
+    if (check.kind === 'sdk') {
+      throw new Error(`Local MCP config (${filePath}) cannot declare type "sdk" server "${name}"`);
+    }
+    if (workspaceMcpEnabled && isReservedWorkspaceMcpName(name)) {
+      throw new Error(`Local MCP config (${filePath}) cannot use reserved server name "${name}" while built-in workspace MCP is enabled (rename it or set CLAUDE_VPS_WORKSPACE_MCP=0)`);
+    }
+    validated[name] = entry;
+    sources[name] = 'claude-vps';
+  }
+  return {
+    servers: { ...validated },
+    sources: { ...sources },
+    skipped,
+    configPath: filePath,
+    configExists: true,
+    claudeJsonPath,
+    claudeJsonExists,
+    explicit,
+  };
+}
+
+export function loadLocalMcpConfig(env = process.env, options = {}) {
+  return loadLocalMcpConfigWithDetails(env, options).servers;
 }
 
 const STRIP_VALUE_FLAGS = new Set([
@@ -215,11 +433,11 @@ export function parseShimArgs(argv) {
     if (flag === '--mcp-config') {
       const val = readValue();
       const parsed = parseJsonOrFile(val);
-      if (!parsed || Array.isArray(parsed) || Object.keys(parsed).some(key => key !== 'mcpServers')
-          || (Object.hasOwn(parsed, 'mcpServers') && (!parsed.mcpServers || typeof parsed.mcpServers !== 'object' || Array.isArray(parsed.mcpServers)))) {
+      const servers = extractMcpServersMap(parsed);
+      if (!servers) {
         invalidMcpConfigs.push('Invalid or unreadable --mcp-config payload');
-      } else if (parsed.mcpServers) {
-        Object.assign(mcpServers, parsed.mcpServers);
+      } else {
+        Object.assign(mcpServers, servers);
       }
       continue;
     }
@@ -468,27 +686,37 @@ export async function uploadAcpForkIfNeeded({ config, routes, remoteNode, info, 
     });
     let stdout = '';
     let stderr = '';
+    let dispatched = false;
     const timer = setTimeout(() => {
       try { child.kill(); } catch {}
-      reject(Object.assign(new Error('SSH upload_fork timed out'), { code: 'HANDSHAKE_TIMEOUT' }));
+      reject(Object.assign(new Error('SSH upload_fork timed out; remote outcome is unknown and was not replayed'), {
+        code: dispatched ? 'OUTCOME_UNKNOWN' : 'HANDSHAKE_TIMEOUT',
+        notDispatched: !dispatched,
+      }));
     }, RELAY_START_TIMEOUT_MS);
     child.stdout.on('data', d => { stdout += d.toString('utf8'); });
     child.stderr.on('data', d => { stderr += d.toString('utf8'); });
-    child.on('error', err => { clearTimeout(timer); reject(err); });
+    child.on('error', err => { clearTimeout(timer); reject(Object.assign(err, { notDispatched: !child.pid })); });
     child.on('close', code => {
       clearTimeout(timer);
       if (code !== 0) {
-        reject(new Error(stderr.trim() || `Remote fork upload failed with exit code ${code}`));
+        const sshFailure = classifySshFailure(stderr);
+        reject(Object.assign(new Error(stderr.trim() || `Remote fork upload failed with exit code ${code}`), {
+          sshFailure,
+          notDispatched: !dispatched,
+        }));
         return;
       }
       try {
         resolve(JSON.parse(stdout.trim()));
       } catch (err) {
-        reject(new Error(`Invalid JSON from remote upload_fork: ${err.message}`));
+        reject(Object.assign(new Error(`Invalid JSON from remote upload_fork: ${err.message}`), { notDispatched: false }));
       }
     });
+    dispatched = true;
+    child.stdin.on('error', () => {});
     child.stdin.end(body, 'utf8');
-  }));
+  }), err => err?.notDispatched === true || err?.code === 'ROUTE_HELPER_UNAVAILABLE');
 
   if (res?.remoteCwd) {
     index.sessions[sessionId] = {
@@ -1046,13 +1274,14 @@ async function loadBridgeModules() {
   const info = await inspectBridge();
   const rt = name => pathToFileURL(path.join(info.root, 'runtime', name)).href;
   const top = name => pathToFileURL(path.join(info.root, name)).href;
-  const [configMod, routesMod, workspaceMod, envMod, streamsMod, mcpRuntimeMod] = await Promise.all([
+  const [configMod, routesMod, workspaceMod, envMod, streamsMod, mcpRuntimeMod, sshMuxMod] = await Promise.all([
     import(rt('bridge-config.mjs')),
     import(rt('ssh-routes.mjs')),
     import(rt('workspace-runtime.mjs')),
     import(rt('project-environment.mjs')),
     import(top('transport-streams.mjs')),
     import(rt('mcp-runtime.mjs')),
+    import(rt('ssh-mux.mjs')).catch(() => null),
   ]);
   return {
     info,
@@ -1063,58 +1292,68 @@ async function loadBridgeModules() {
     envMod,
     streams: streamsMod,
     mcpRuntime: mcpRuntimeMod,
+    sshMux: sshMuxMod,
   };
 }
 
-async function runSshOneShotResult(config, SshRoutes, classifySshFailure, remoteCmd, timeoutMs = 12_000) {
+async function runSshOneShotResult(config, SshRoutes, classifySshFailure, remoteCmd, timeoutMs = 12_000, sshMux = null) {
+  const collectChild = child => new Promise((resolve, reject) => {
+    let stdout = '';
+    let stderr = '';
+    const timer = setTimeout(() => {
+      try { child.kill(); } catch {}
+      reject(Object.assign(new Error('SSH one-shot command timed out'), { code: 'HANDSHAKE_TIMEOUT' }));
+    }, timeoutMs);
+    child.stdout.setEncoding('utf8');
+    child.stderr.setEncoding('utf8');
+    child.stdout.on('data', d => { stdout += d; });
+    child.stderr.on('data', d => { stderr += d; });
+    child.on('error', err => { clearTimeout(timer); reject(err); });
+    child.on('close', code => {
+      clearTimeout(timer);
+      if (code === 255) {
+        reject(Object.assign(new Error(stderr.trim() || `SSH exited with code ${code}`), { sshFailure: classifySshFailure(stderr) }));
+      } else {
+        resolve({ code: code ?? 0, stdout, stderr });
+      }
+    });
+  });
+
+  if (typeof sshMux?.trySpawnViaMux === 'function') {
+    const muxChild = await sshMux.trySpawnViaMux(config, remoteCmd, { stdinClosed: true, timeoutMs });
+    if (muxChild) {
+      return collectChild(muxChild);
+    }
+  }
+
   const routes = new SshRoutes(config);
   return routes.firstAvailable(async r => {
     const sshArgs = r.args(remoteCmd, { connectTimeout: 10 });
-    return new Promise((resolve, reject) => {
-      const child = spawn(config.sshExecutable, sshArgs, { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
-      let stdout = '';
-      let stderr = '';
-      const timer = setTimeout(() => {
-        child.kill();
-        reject(Object.assign(new Error('SSH one-shot command timed out'), { code: 'HANDSHAKE_TIMEOUT' }));
-      }, timeoutMs);
-      child.stdout.setEncoding('utf8');
-      child.stderr.setEncoding('utf8');
-      child.stdout.on('data', d => { stdout += d; });
-      child.stderr.on('data', d => { stderr += d; });
-      child.on('error', err => { clearTimeout(timer); reject(err); });
-      child.on('close', code => {
-        clearTimeout(timer);
-        if (code === 255) {
-          reject(Object.assign(new Error(stderr.trim() || `SSH exited with code ${code}`), { sshFailure: classifySshFailure(stderr) }));
-        } else {
-          resolve({ code: code ?? 0, stdout, stderr });
-        }
-      });
-    });
+    const child = spawn(config.sshExecutable, sshArgs, { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+    return collectChild(child);
   });
 }
 
-async function runSshOneShot(config, SshRoutes, classifySshFailure, remoteCmd, timeoutMs = 12_000) {
-  const res = await runSshOneShotResult(config, SshRoutes, classifySshFailure, remoteCmd, timeoutMs);
+async function runSshOneShot(config, SshRoutes, classifySshFailure, remoteCmd, timeoutMs = 12_000, sshMux = null) {
+  const res = await runSshOneShotResult(config, SshRoutes, classifySshFailure, remoteCmd, timeoutMs, sshMux);
   if (res.code === 0 && res.stdout.trim()) return res.stdout.trim();
   throw Object.assign(new Error(res.stderr.trim() || `SSH exited with code ${res.code}`), { sshFailure: classifySshFailure(res.stderr) });
 }
 
-async function handleAuthStatusCheck(config, SshRoutes, classifySshFailure, { forwarded = [], extraSettings = null } = {}) {
+async function handleAuthStatusCheck(config, SshRoutes, classifySshFailure, { forwarded = [], extraSettings = null, sshMux = null } = {}) {
   const claudeFlags = [];
   if (extraSettings) {
     claudeFlags.push('--settings', JSON.stringify(extraSettings));
   }
   const argsList = [...claudeFlags, ...forwarded].map(shellQuote).join(' ');
   const remoteCmd = `bash -lc ${shellQuote(`"$(cat ${shellQuote(`${config.remoteRoot}/claude-path`)})" ${argsList}`)}`;
-  const res = await runSshOneShotResult(config, SshRoutes, classifySshFailure, remoteCmd, 15_000);
+  const res = await runSshOneShotResult(config, SshRoutes, classifySshFailure, remoteCmd, 15_000, sshMux);
   if (res.stdout) process.stdout.write(res.stdout);
   if (res.stderr) process.stderr.write(res.stderr);
   process.exitCode = res.code;
 }
 
-async function handleVersionCheck(config, SshRoutes, classifySshFailure, { live = false } = {}) {
+async function handleVersionCheck(config, SshRoutes, classifySshFailure, { live = false, sshMux = null } = {}) {
   if (!live) {
     try {
       const cached = JSON.parse(await readFile(versionCachePath, 'utf8'));
@@ -1135,7 +1374,7 @@ async function handleVersionCheck(config, SshRoutes, classifySshFailure, { live 
   }
 
   const remoteCmd = `bash -lc ${shellQuote(`"$(cat ${shellQuote(`${config.remoteRoot}/claude-path`)})" --version`)}`;
-  const version = await runSshOneShot(config, SshRoutes, classifySshFailure, remoteCmd);
+  const version = await runSshOneShot(config, SshRoutes, classifySshFailure, remoteCmd, 12_000, sshMux);
   try {
     await writeFile(versionCachePath, JSON.stringify({
       sshHost: config.sshHost,
@@ -1512,6 +1751,7 @@ export function prepareInitializeControlRequest(request, {
   cwd,
   probeOnly = false,
   hasPendingInitMcp = false,
+  structuredWorkspaceMcp = true,
 } = {}) {
   const nextReq = { ...request };
   let staged = null;
@@ -1529,6 +1769,12 @@ export function prepareInitializeControlRequest(request, {
     if (hasPendingInitMcp) {
       return { error: 'An initialize MCP setup is already in progress' };
     }
+    if (structuredWorkspaceMcp && nextReq.mcpServers && typeof nextReq.mcpServers === 'object') {
+      const conflict = Object.keys(nextReq.mcpServers).find(isReservedWorkspaceMcpName);
+      if (conflict) {
+        return { error: `initialize mcpServers cannot use reserved server name "${conflict}" while built-in workspace MCP is enabled` };
+      }
+    }
     const mergedInput = { ...parsedMcpServers, ...nextReq.mcpServers };
     staged = localMcpHub.stageServers(mergedInput, remoteRoot, cwd);
     nextReq.mcpServers = staged.servers;
@@ -1543,6 +1789,35 @@ export function prepareInitializeControlRequest(request, {
     return { error: 'initialize contains local-only MCP or environment configuration' };
   }
   return { request: nextReq, staged };
+}
+
+export function prepareMcpSetServersControlRequest(request, {
+  baseMcpServers = {},
+  localMcpHub,
+  remoteRoot,
+  cwd,
+  probeOnly = false,
+  hasPendingMcpUpdate = false,
+  structuredWorkspaceMcp = true,
+} = {}) {
+  if (hasPendingMcpUpdate) {
+    return { error: 'An MCP server update is already in progress' };
+  }
+  if (!request?.servers || typeof request.servers !== 'object' || Array.isArray(request.servers)) {
+    return { error: 'Invalid local MCP server configuration' };
+  }
+  if (probeOnly && Object.keys(request.servers).length > 0) {
+    return { error: 'Local MCP requires a bound Windows project' };
+  }
+  if (structuredWorkspaceMcp) {
+    const conflict = Object.keys(request.servers).find(isReservedWorkspaceMcpName);
+    if (conflict) {
+      return { error: `mcp_set_servers cannot use reserved server name "${conflict}" while built-in workspace MCP is enabled` };
+    }
+  }
+  const mergedServers = probeOnly ? request.servers : { ...baseMcpServers, ...request.servers };
+  const staged = localMcpHub.stageServers(mergedServers, remoteRoot, cwd);
+  return { servers: staged.servers, staged };
 }
 
 export function shouldPresentWorkspaceStream(env = process.env) {
@@ -1565,10 +1840,10 @@ async function main() {
     return;
   }
 
-  const { info: bridgeInfo, config, SshRoutes, classifySshFailure, workspace, envMod, streams, mcpRuntime } = await loadBridgeModules();
+  const { info: bridgeInfo, config, SshRoutes, classifySshFailure, workspace, envMod, streams, mcpRuntime, sshMux } = await loadBridgeModules();
 
   if (parsed.isVersionCheck) {
-    await handleVersionCheck(config, SshRoutes, classifySshFailure, { live: parsed.liveVersionCheck });
+    await handleVersionCheck(config, SshRoutes, classifySshFailure, { live: parsed.liveVersionCheck, sshMux });
     return;
   }
 
@@ -1584,6 +1859,7 @@ async function main() {
     await handleAuthStatusCheck(config, SshRoutes, classifySshFailure, {
       forwarded: parsed.forwarded,
       extraSettings: parsed.extraSettings,
+      sshMux,
     });
     return;
   }
@@ -1653,8 +1929,23 @@ async function main() {
     return true;
   }
 
-  if (Object.keys(parsed.mcpServers).length > 0) {
-    localMcpHub.registerServers(parsed.mcpServers, config.remoteRoot, cwd);
+  const structuredWorkspaceMcp = !probeOnly && shouldEnableStructuredWorkspaceMcp(process.env);
+  const localMcpDetails = probeOnly ? { servers: {}, skipped: [] } : loadLocalMcpConfigWithDetails(process.env, { cwd });
+  for (const item of localMcpDetails.skipped) {
+    if (item.source.startsWith('claude.json') && !String(item.reason).startsWith('disabled')) {
+      process.stderr.write(`Skipped local MCP "${item.name}" from ${item.source}: ${item.reason}\n`);
+    }
+  }
+  const fileMcpServers = localMcpDetails.servers;
+  const baseMcpServers = probeOnly ? {} : { ...fileMcpServers, ...parsed.mcpServers };
+  if (structuredWorkspaceMcp) {
+    const conflict = Object.keys(baseMcpServers).find(isReservedWorkspaceMcpName);
+    if (conflict) {
+      throw new Error(`Local MCP configuration cannot use reserved server name "${conflict}" while built-in workspace MCP is enabled (rename it or set CLAUDE_VPS_WORKSPACE_MCP=0)`);
+    }
+  }
+  if (Object.keys(baseMcpServers).length > 0) {
+    localMcpHub.registerServers(baseMcpServers, config.remoteRoot, cwd);
   }
 
   if (!probeOnly) {
@@ -1674,7 +1965,9 @@ async function main() {
     });
     try {
       const environment = await envMod.projectEnvironment(info.cwd);
-      projectContext = await envMod.environmentContext(environment);
+      projectContext = await envMod.environmentContext(environment, {
+        includeSnapshot: process.env.CLAUDE_VPS_WORKSPACE_SNAPSHOT !== '0',
+      });
     } catch {
       projectContext = '';
     }
@@ -1702,6 +1995,7 @@ async function main() {
   const workspacePresenter = createWorkspaceStreamPresenter({
     cwd: info?.cwd ?? cwd,
     enabled: !probeOnly && shouldPresentWorkspaceStream(process.env),
+    allowStructuredWorkspace: structuredWorkspaceMcp,
   });
 
   const startPayload = {
@@ -1723,6 +2017,7 @@ async function main() {
     zeroTools: parsed.zeroTools,
     requestedTools: parsed.requestedTools,
     agentAvailable,
+    structuredWorkspaceMcp,
   };
 
   let activeSsh = null;
@@ -2213,16 +2508,23 @@ async function main() {
       if (msg?.type === 'control_request' && msg.request?.subtype === 'mcp_set_servers') {
         try {
           if (typeof msg.request_id !== 'string' || !msg.request_id) throw new Error('Missing MCP control request ID');
-          if (pendingMcpUpdate) throw new Error('An MCP server update is already in progress');
-          if (probeOnly && Object.keys(msg.request.servers ?? {}).length) throw new Error('Local MCP requires a bound Windows project');
-          const update = localMcpHub.stageServers(msg.request.servers, config.remoteRoot, info?.cwd ?? cwd);
-          pendingMcpUpdate = { ...update, id: msg.request_id };
+          const prepared = prepareMcpSetServersControlRequest(msg.request, {
+            baseMcpServers,
+            localMcpHub,
+            remoteRoot: config.remoteRoot,
+            cwd: info?.cwd ?? cwd,
+            probeOnly,
+            hasPendingMcpUpdate: Boolean(pendingMcpUpdate),
+            structuredWorkspaceMcp,
+          });
+          if (prepared.error) throw new Error(prepared.error);
+          pendingMcpUpdate = { ...prepared.staged, id: msg.request_id };
           sendToRelay({
             type: 'claude_in',
             line: JSON.stringify({
               type: 'control_request',
               request_id: msg.request_id,
-              request: { subtype: 'mcp_set_servers', servers: update.servers },
+              request: { subtype: 'mcp_set_servers', servers: prepared.servers },
             }),
           });
         } catch (err) {
@@ -2246,12 +2548,13 @@ async function main() {
             return;
           }
           const prepared = prepareInitializeControlRequest(msg.request, {
-            parsedMcpServers: parsed.mcpServers,
+            parsedMcpServers: baseMcpServers,
             localMcpHub,
             remoteRoot: config.remoteRoot,
             cwd: info?.cwd ?? cwd,
             probeOnly,
             hasPendingInitMcp: Boolean(pendingInitMcp),
+            structuredWorkspaceMcp,
           });
           if (prepared.error) {
             respondControlError(msg.request_id, prepared.error);
@@ -2281,16 +2584,23 @@ async function main() {
               const op = parseApprovedWorkspaceCommand(approvedInput.command);
               if (op) workspace.recordApproval?.(sessionId, op);
             } else if (typeof pendingTool.tool_name === 'string' && pendingTool.tool_name.startsWith('mcp__')) {
-              const resolved = resolveLocalMcpTool([...localMcpHub.allNames(), 'playwright', 'tavily'], pendingTool.tool_name);
-              if (resolved) {
-                if (resolved.server === 'playwright' && !localMcpHub.has('playwright')) {
-                  workspace.recordApproval?.(sessionId, {
-                    action: 'mcp-call',
-                    tool: pendingTool.tool_name,
-                    arguments: approvedInput ?? {},
-                  });
-                } else {
-                  recordMcpApproval(resolved.server, resolved.toolName, approvedInput ?? {});
+              const structuredOp = structuredWorkspaceMcp
+                ? parseStructuredWorkspaceTool(pendingTool.tool_name, approvedInput)
+                : null;
+              if (structuredOp) {
+                workspace.recordApproval?.(sessionId, structuredOp);
+              } else {
+                const resolved = resolveLocalMcpTool([...localMcpHub.allNames(), 'playwright', 'tavily'], pendingTool.tool_name);
+                if (resolved) {
+                  if (resolved.server === 'playwright' && !localMcpHub.has('playwright')) {
+                    workspace.recordApproval?.(sessionId, {
+                      action: 'mcp-call',
+                      tool: pendingTool.tool_name,
+                      arguments: approvedInput ?? {},
+                    });
+                  } else {
+                    recordMcpApproval(resolved.server, resolved.toolName, approvedInput ?? {});
+                  }
                 }
               }
             }
@@ -2421,94 +2731,120 @@ async function main() {
     remoteCmd = `${command} && exec ${remoteCmd}`;
   }
 
-  const connected = await routes.firstAvailable(async route => {
-    const sshArgs = route.args(remoteCmd, { connectTimeout: 12, keepAlive: true });
-    return new Promise((resolve, reject) => {
+  const attachRelayChild = (child, routeLabel) => new Promise((resolve, reject) => {
+    const writer = new streams.JsonWriter(child.stdin, { onError: () => {} });
+    let started = false;
+    let stdoutReceived = false;
+    let startupStderr = '';
+
+    const timer = setTimeout(() => {
+      if (started) return;
+      try { child.kill(); } catch {}
+      reject(Object.assign(new Error(`SSH route "${routeLabel}" timed out waiting for relay startup`), {
+        code: 'HANDSHAKE_TIMEOUT',
+        sshFailure: classifySshFailure(startupStderr),
+        notDispatched: false,
+      }));
+    }, RELAY_START_TIMEOUT_MS);
+
+    child.stdout.once('data', () => { stdoutReceived = true; });
+    child.stderr.setEncoding('utf8');
+    child.stderr.on('data', chunk => {
+      if (!started) startupStderr = (startupStderr + chunk).slice(-4000);
+      else process.stderr.write(chunk);
+    });
+
+    const reader = streams.readJsonLines(child.stdout, frame => {
+      stdoutReceived = true;
+      if (!frame || typeof frame !== 'object') return;
+      if (!started && frame.type === 'started') {
+        started = true;
+        clearTimeout(timer);
+        resolve({ child, writer, reader });
+        return;
+      }
+      if (frame.type === 'claude_out' && typeof frame.line === 'string') {
+        if (!usageSync.consumeResponseLine(frame.line)) enqueueClaudeOut(frame.line);
+      } else if (frame.type === 'claude_err' && typeof frame.text === 'string') {
+        process.stderr.write(frame.text);
+      } else if (frame.type === 'local_req') {
+        void handleLocalReq(frame);
+      } else if (frame.type === 'exit') {
+        remoteExitCode = typeof frame.code === 'number' ? frame.code : 0;
+      }
+    }, {
+      onError: err => {
+        if (!started) {
+          clearTimeout(timer);
+          try { child.kill(); } catch {}
+          reject(Object.assign(err, { notDispatched: false }));
+        } else {
+          process.stderr.write(`Claude VPS shim stream error: ${err?.message ?? err}\n`);
+        }
+      },
+      onEnd: () => {},
+    });
+
+    child.on('error', err => {
+      if (!started) {
+        clearTimeout(timer);
+        reject(Object.assign(err, { notDispatched: !child.pid }));
+      } else {
+        process.stderr.write(`Failed to start SSH to ${config.sshHost}: ${err.message}\n`);
+        void cleanup(1, { unexpectedDisconnect: !activeStopRequested });
+      }
+    });
+
+    child.on('close', code => {
+      if (!started) {
+        clearTimeout(timer);
+        const sshFailure = classifySshFailure(startupStderr);
+        reject(Object.assign(
+          new Error(startupStderr.trim() || `SSH route "${routeLabel}" closed with code ${code}`),
+          {
+            sshFailure,
+            // Direct SSH has no wire-level ACK before stdin is queued; never replay after spawn.
+            notDispatched: false,
+          },
+        ));
+      } else {
+        const unexpectedDisconnect = !activeStopRequested && (remoteExitCode === null || (code !== 0 && activeTurn));
+        void cleanup(remoteExitCode !== null ? remoteExitCode : (code ?? 1), { unexpectedDisconnect });
+      }
+    });
+
+    try {
+      writer.send(startPayload);
+    } catch (err) {
+      clearTimeout(timer);
+      try { child.kill(); } catch {}
+      reject(Object.assign(err, { notDispatched: false }));
+    }
+  });
+
+  let connected = null;
+  if (typeof sshMux?.trySpawnViaMux === 'function') {
+    // Only fall back to direct SSH when confirmed not dispatched (null).
+    // Once a mux channel opens and startPayload is sent, never spawn a duplicate session.
+    const muxChild = await sshMux.trySpawnViaMux(config, remoteCmd, {
+      stdinClosed: false,
+      timeoutMs: RELAY_START_TIMEOUT_MS,
+    });
+    if (muxChild) {
+      connected = await attachRelayChild(muxChild, `mux:${muxChild.muxRoute ?? 'default'}`);
+    }
+  }
+
+  if (!connected) {
+    connected = await routes.firstAvailable(async route => {
+      const sshArgs = route.args(remoteCmd, { connectTimeout: 12, keepAlive: true });
       const child = spawn(config.sshExecutable, sshArgs, {
         windowsHide: true,
         stdio: ['pipe', 'pipe', 'pipe'],
       });
-      const writer = new streams.JsonWriter(child.stdin, { onError: () => {} });
-      let started = false;
-      let startupStderr = '';
-
-      const timer = setTimeout(() => {
-        if (started) return;
-        try { child.kill(); } catch {}
-        reject(Object.assign(new Error(`SSH route "${route.current.name}" timed out waiting for relay startup`), {
-          code: 'HANDSHAKE_TIMEOUT',
-          sshFailure: classifySshFailure(startupStderr),
-        }));
-      }, RELAY_START_TIMEOUT_MS);
-
-      child.stderr.setEncoding('utf8');
-      child.stderr.on('data', chunk => {
-        if (!started) startupStderr = (startupStderr + chunk).slice(-4000);
-        else process.stderr.write(chunk);
-      });
-
-      const reader = streams.readJsonLines(child.stdout, frame => {
-        if (!frame || typeof frame !== 'object') return;
-        if (!started && frame.type === 'started') {
-          started = true;
-          clearTimeout(timer);
-          resolve({ child, writer, reader });
-          return;
-        }
-        if (frame.type === 'claude_out' && typeof frame.line === 'string') {
-          if (!usageSync.consumeResponseLine(frame.line)) enqueueClaudeOut(frame.line);
-        } else if (frame.type === 'claude_err' && typeof frame.text === 'string') {
-          process.stderr.write(frame.text);
-        } else if (frame.type === 'local_req') {
-          void handleLocalReq(frame);
-        } else if (frame.type === 'exit') {
-          remoteExitCode = typeof frame.code === 'number' ? frame.code : 0;
-        }
-      }, {
-        onError: err => {
-          if (!started) {
-            clearTimeout(timer);
-            try { child.kill(); } catch {}
-            reject(err);
-          } else {
-            process.stderr.write(`Claude VPS shim stream error: ${err?.message ?? err}\n`);
-          }
-        },
-        onEnd: () => {},
-      });
-
-      child.on('error', err => {
-        if (!started) {
-          clearTimeout(timer);
-          reject(err);
-        } else {
-          process.stderr.write(`Failed to start SSH to ${config.sshHost}: ${err.message}\n`);
-          void cleanup(1, { unexpectedDisconnect: !activeStopRequested });
-        }
-      });
-
-      child.on('close', code => {
-        if (!started) {
-          clearTimeout(timer);
-          reject(Object.assign(
-            new Error(startupStderr.trim() || `SSH route "${route.current.name}" closed with code ${code}`),
-            { sshFailure: classifySshFailure(startupStderr) },
-          ));
-        } else {
-          const unexpectedDisconnect = !activeStopRequested && (remoteExitCode === null || (code !== 0 && activeTurn));
-          void cleanup(remoteExitCode !== null ? remoteExitCode : (code ?? 1), { unexpectedDisconnect });
-        }
-      });
-
-      try {
-        writer.send(startPayload);
-      } catch (err) {
-        clearTimeout(timer);
-        try { child.kill(); } catch {}
-        reject(err);
-      }
-    });
-  });
+      return attachRelayChild(child, route.current.name);
+    }, err => err?.notDispatched === true || err?.code === 'ROUTE_HELPER_UNAVAILABLE');
+  }
 
   activeSsh = connected.child;
   activeWriter = connected.writer;

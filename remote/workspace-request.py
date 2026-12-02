@@ -1,5 +1,5 @@
 """One parser shared by native approval and execution; no shell evaluation."""
-import argparse, json
+import argparse, json, re
 from pathlib import Path
 
 def request_schema():
@@ -38,6 +38,9 @@ def validate(request, internal=False, permission=False):
         if 'startLine' in request and 'endLine' in request and request['endLine']<request['startLine']:bad('endLine must be >= startLine')
         if 'offset' in request and ('startLine' in request or 'endLine' in request):bad('Cannot combine offset with startLine or endLine')
         if 'limit' in request and 'endLine' in request:bad('Cannot combine limit with endLine')
+    if request['action'] in ('media','media-export') and 'pages' in request:
+        if len(request['pages'])>64 or not re.fullmatch(r'[1-9]\d*(?:-[1-9]\d*)?(?:,[1-9]\d*(?:-[1-9]\d*)?)*',request['pages']):
+            bad('pages must be a comma-separated 1-based page range like "1-5" or "1,3-4"')
     if request['action']=='batch':
         for item in request['requests']:
             validate(item)
@@ -62,4 +65,5 @@ def parse(argv):
     parser.add_argument('--stream',choices=['stdout','stderr']);parser.add_argument('--segment',type=int,choices=[0,1])
     parser.add_argument('--segment-id',dest='segmentId')
     parser.add_argument('--search-id',dest='searchId');parser.add_argument('--encoding',choices=['utf-8','base64'])
+    parser.add_argument('--pages')
     args=vars(parser.parse_args(argv));return validate({k:v for k,v in args.items() if v is not None})

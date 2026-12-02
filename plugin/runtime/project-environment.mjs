@@ -1,13 +1,21 @@
 import {getBridgeConfig} from './bridge-config.mjs';
 // Local configuration is interpreted here. Credentials and provider settings never leave Windows.
+import {execFile} from 'node:child_process';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
 import {createHash} from 'node:crypto';
+import {promisify} from 'node:util';
 import {spawnOwnedProcess,stopProcessTree} from './process-tree.mjs';
 import {parse as parseYaml} from 'yaml';
 import picomatch from 'picomatch';
 import {mcpOperation} from './mcp-runtime.mjs';
+const execFileAsync=promisify(execFile);
+const SNAPSHOT_IGNORED_DIRS=new Set(['.git','node_modules','dist','build','.next','.nuxt','out','target','__pycache__','.venv','venv','.bridge-media','.codexhost','.idea','.vscode']);
+const SNAPSHOT_PRIVATE_NAME=/^(?:\.env(?:\..+)?|.*\.(?:pem|key|p12|pfx|jks|kdbx)|id_(?:rsa|ed25519|ecdsa)(?:\.pub)?|.*(?:secret|credential|private).*\.json)$/i;
+const SNAPSHOT_MAX_ENTRIES=60;
+const SNAPSHOT_MAX_GIT_LINES=25;
+const SNAPSHOT_MAX_BYTES=4096;
 
 const sha=value=>createHash('sha256').update(value).digest('hex');
 const slash=value=>value.replaceAll('\\','/');
@@ -102,9 +110,137 @@ export async function applicableRules(environment,target='.'){
   for(const root of sub){for(const name of ['AGENTS.md','CLAUDE.md','CLAUDE.local.md','.claude/CLAUDE.md'])await nestedRule(path.join(root,name),root);for(const file of await markdownFiles(path.join(root,'.claude','rules')))await nestedRule(file,root);}
   return collected.filter(r=>inside(r.scope,absolute)&&(!r.paths.length||r.paths.some(pattern=>picomatch(pattern,{dot:true})(slash(path.relative(r.scope,absolute))))));
 }
-export async function environmentContext(environment,{target='.',includeRules=true}={}){
+function isSnapshotPathVisible(environment,absPath,isDir,mode){
+  const base=path.basename(absPath);
+  if(base.startsWith('.')||SNAPSHOT_PRIVATE_NAME.test(base))return false;
+  if(!environment||typeof environment!=='object')return true;
+  const listDecision=permissionDecision(environment,{action:'list',path:absPath},mode);
+  if(listDecision.decision!=='allow')return false;
+  if(!isDir){
+    const readDecision=permissionDecision(environment,{action:'read',path:absPath},mode);
+    if(readDecision.decision!=='allow')return false;
+  }
+  return true;
+}
+export async function workspaceSnapshot(cwdOrEnv,{maxEntries=SNAPSHOT_MAX_ENTRIES,maxGitLines=SNAPSHOT_MAX_GIT_LINES,gitTimeoutMs=2000,mode}={}){
+  const environment=cwdOrEnv&&typeof cwdOrEnv==='object'&&typeof cwdOrEnv.cwd==='string'?cwdOrEnv:null;
+  const cwd=environment?environment.cwd:cwdOrEnv;
+  if(typeof cwd!=='string'||!cwd)return '';
+  const effectiveMode=mode??environment?.defaultMode??'default';
+  if(environment&&permissionDecision(environment,{action:'list',path:cwd},effectiveMode).decision!=='allow')return '';
+  const treeLines=[];
+  let truncatedTree=false;
+  try{
+    const top=(await fs.readdir(cwd,{withFileTypes:true})).sort((a,b)=>{
+      const ad=a.isDirectory()?0:1,bd=b.isDirectory()?0:1;
+      return ad!==bd?ad-bd:a.name.localeCompare(b.name);
+    });
+    for(const entry of top){
+      if(treeLines.length>=maxEntries){truncatedTree=true;break;}
+      const entryPath=path.join(cwd,entry.name);
+      if(entry.isDirectory()){
+        if(SNAPSHOT_IGNORED_DIRS.has(entry.name))continue;
+        if(!isSnapshotPathVisible(environment,entryPath,true,effectiveMode))continue;
+        treeLines.push(entry.name+'/');
+        if(treeLines.length>=maxEntries){truncatedTree=true;break;}
+        try{
+          const children=(await fs.readdir(entryPath,{withFileTypes:true}))
+            .filter(c=>!(c.isDirectory()&&SNAPSHOT_IGNORED_DIRS.has(c.name))&&isSnapshotPathVisible(environment,path.join(entryPath,c.name),c.isDirectory(),effectiveMode))
+            .sort((a,b)=>{const ad=a.isDirectory()?0:1,bd=b.isDirectory()?0:1;return ad!==bd?ad-bd:a.name.localeCompare(b.name);});
+          const childCap=Math.min(children.length,12);
+          for(let i=0;i<childCap;i++){
+            if(treeLines.length>=maxEntries){truncatedTree=true;break;}
+            treeLines.push('  '+children[i].name+(children[i].isDirectory()?'/':''));
+          }
+          if(children.length>childCap&&treeLines.length<maxEntries)treeLines.push('  ... (+'+(children.length-childCap)+' more)');
+        }catch{}
+      }else{
+        if(!isSnapshotPathVisible(environment,entryPath,false,effectiveMode))continue;
+        treeLines.push(entry.name);
+      }
+    }
+  }catch{
+    return '';
+  }
+  let gitSection='';
+  try{
+    const {stdout:topOut}=await execFileAsync('git',['rev-parse','--show-toplevel'],{cwd,windowsHide:true,timeout:gitTimeoutMs,maxBuffer:16384});
+    const repoRoot=await fs.realpath(topOut.trim());
+    const realCwd=await fs.realpath(cwd);
+    const {stdout}=await execFileAsync('git',['status','--porcelain=v1','-z','--branch'],{cwd,windowsHide:true,timeout:gitTimeoutMs,maxBuffer:65536});
+    const records=stdout.split('\0');
+    let branchLine='';
+    let idx=0;
+    if(records.length&&records[0].startsWith('## ')){
+      branchLine=records[0].slice(3).trim();
+      idx=1;
+    }
+    const visibleChanges=[];
+    let inProjectHidden=0;
+    const checkGitPath=relPath=>{
+      if(!relPath)return null;
+      const abs=path.resolve(repoRoot,relPath);
+      if(!inside(realCwd,abs))return {inProject:false,visible:false};
+      const relToCwd=slash(path.relative(realCwd,abs));
+      const segments=relToCwd.split('/').filter(Boolean);
+      if(segments.some(seg=>seg.startsWith('.')||SNAPSHOT_IGNORED_DIRS.has(seg)||SNAPSHOT_PRIVATE_NAME.test(seg))){
+        return {inProject:true,visible:false};
+      }
+      const isDir=relPath.endsWith('/');
+      const vis=isSnapshotPathVisible(environment,abs,isDir,effectiveMode);
+      return {inProject:true,visible:vis,display:relToCwd+(isDir&&!relToCwd.endsWith('/')?'/':'')};
+    };
+    while(idx<records.length){
+      const entry=records[idx++];
+      if(!entry||entry.length<4)continue;
+      const xy=entry.slice(0,2);
+      const firstPath=entry.slice(3);
+      const isRenameOrCopy=xy[0]==='R'||xy[0]==='C'||xy[1]==='R'||xy[1]==='C';
+      const secondPath=isRenameOrCopy?(records[idx++]??''):null;
+      const c1=checkGitPath(firstPath);
+      const c2=secondPath!==null?checkGitPath(secondPath):null;
+      const touchesProject=Boolean(c1?.inProject||c2?.inProject);
+      if(!touchesProject)continue;
+      const bothVisible=Boolean(c1?.inProject&&c1.visible&&(c2===null||(c2.inProject&&c2.visible)));
+      if(bothVisible){
+        visibleChanges.push(secondPath!==null?`${xy} ${c2.display} -> ${c1.display}`:`${xy} ${c1.display}`);
+      }else{
+        inProjectHidden+=1;
+      }
+    }
+    if(branchLine||visibleChanges.length||inProjectHidden){
+      const shown=visibleChanges.slice(0,maxGitLines);
+      const gitParts=[];
+      if(branchLine)gitParts.push('Git branch: '+branchLine);
+      if(shown.length){
+        gitParts.push('Git status ('+visibleChanges.length+' visible changed'+(inProjectHidden?`, ${inProjectHidden} filtered`:'')+'):\n'+shown.join('\n')+(visibleChanges.length>shown.length?'\n... (+'+(visibleChanges.length-shown.length)+' more)':''));
+      }else if(inProjectHidden>0){
+        gitParts.push(`Git status: ${inProjectHidden} changed entries filtered by visibility policy`);
+      }else if(branchLine){
+        gitParts.push('Git working tree: clean');
+      }
+      gitSection=gitParts.join('\n');
+    }
+  }catch{
+    // Not a git repository or git unavailable; omit git summary silently.
+  }
+  if(!treeLines.length&&!gitSection)return '';
+  const parts=['Workspace snapshot at session start (point-in-time overview; re-read files before editing):'];
+  if(gitSection)parts.push(gitSection);
+  if(treeLines.length)parts.push('Directory overview (2 levels):\n'+treeLines.join('\n')+(truncatedTree?'\n... (truncated)':''));
+  let text=parts.join('\n');
+  if(Buffer.byteLength(text,'utf8')>SNAPSHOT_MAX_BYTES){
+    text=Buffer.from(text,'utf8').subarray(0,SNAPSHOT_MAX_BYTES-24).toString('utf8')+'\n... (snapshot capped)';
+  }
+  return text;
+}
+export async function environmentContext(environment,{target='.',includeRules=true,includeSnapshot=false}={}){
   const rules=includeRules?await applicableRules(environment,target):[];
   const lines=['Windows workspace context (configuration, not a new task).','Project: '+environment.cwd,'Configuration fingerprint: '+environment.fingerprint,'Rules apply only within their stated scope; deeper project rules refine parent rules. The current user request remains authoritative.'];
+  if(includeSnapshot&&target==='.'){
+    const snap=await workspaceSnapshot(environment).catch(()=>'');
+    if(snap)lines.push('\n'+snap);
+  }
   for(const rule of rules)lines.push('\nRule '+rule.path+' (scope '+rule.scope+'):\n'+rule.content);
   const conditional=environment.rules.filter(r=>r.paths.length);if(conditional.length)lines.push('\nConditional rules (loaded before matching file operations):\n'+JSON.stringify(conditional.map(({path,scope,paths})=>({path,scope,paths}))));
   lines.push('\nAvailable local capabilities (read via action capability, id; scripts run on Windows):\n'+JSON.stringify(environment.capabilities.map(({id,name,description,path,disableModelInvocation})=>({id,name,description,path,disableModelInvocation}))));

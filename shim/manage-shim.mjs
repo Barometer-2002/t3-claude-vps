@@ -7,6 +7,9 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs, promisify } from 'node:util';
 import { inspectBridge } from './bridge-installation.mjs';
+import { LocalHttpMcpClient, LocalStdioMcpClient } from './http-mcp-client.mjs';
+import { validateLocalMcpServerConfig } from './mcp-policy.mjs';
+import { loadLocalMcpConfigWithDetails } from './claude-vps-shim.mjs';
 
 const execFileAsync = promisify(execFile);
 const shimSourceDir = path.dirname(fileURLToPath(import.meta.url));
@@ -461,11 +464,230 @@ export async function uninstallShim({ shimDir = defaultShimDir(), force = false,
   });
 }
 
+const DEFAULT_MCP_CHECK_TIMEOUT_MS = 15_000;
+const MAX_MCP_TOOL_PAGES = 10;
+
+function sanitizeMcpDiagnostic(text, maxLen = 240) {
+  if (typeof text !== 'string') return '';
+  const cleaned = text
+    .replace(/\bBearer\s+\S+/gi, 'Bearer [REDACTED]')
+    .replace(/\bBasic\s+[A-Za-z0-9+/=]+/gi, 'Basic [REDACTED]')
+    .replace(/\bsk-ant-(?:api\d+|oat\d+)-[A-Za-z0-9_-]+/g, '[REDACTED]')
+    .replace(/(?:authorization|api[-_]?key|token|secret|password)\s*[:=]\s*[^\s,;'"}\]]+/gi, '[REDACTED]')
+    .replace(/[\x00-\x1f\x7f]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!cleaned) return '';
+  return cleaned.length > maxLen ? `${cleaned.slice(0, maxLen)}...` : cleaned;
+}
+
+async function probeSingleLocalMcpServer(name, entry, { cwd, timeoutMs }) {
+  const startedAt = Date.now();
+  const check = validateLocalMcpServerConfig(name, entry);
+  if (!check.ok) {
+    return { name, kind: 'invalid', ok: false, durationMs: Date.now() - startedAt, error: sanitizeMcpDiagnostic(check.error) };
+  }
+  if (check.kind === 'sdk') {
+    return { name, kind: 'sdk', ok: false, durationMs: Date.now() - startedAt, error: 'type "sdk" cannot be declared in mcp-servers.json' };
+  }
+  const client = check.kind === 'http'
+    ? new LocalHttpMcpClient(entry, { requestTimeoutMs: timeoutMs, closeTimeoutMs: 2000 })
+    : new LocalStdioMcpClient(entry, cwd, { requestTimeoutMs: timeoutMs });
+  const connectionId = `mcp-check-${randomUUID()}`;
+  try {
+    const initReply = await client.handle({
+      connectionId,
+      frame: {
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'initialize',
+        params: {
+          protocolVersion: '2025-03-26',
+          capabilities: {},
+          clientInfo: { name: 'claude-vps-mcp-check', version: '1.0.0' },
+        },
+      },
+    });
+    if (initReply?.error) {
+      return {
+        name,
+        kind: check.kind,
+        ok: false,
+        durationMs: Date.now() - startedAt,
+        error: sanitizeMcpDiagnostic(initReply.error.message || 'MCP initialize failed'),
+      };
+    }
+    const initResult = initReply?.result;
+    if (!initResult || typeof initResult !== 'object' || Array.isArray(initResult)
+        || typeof initResult.protocolVersion !== 'string' || !initResult.protocolVersion.trim()
+        || !initResult.capabilities || typeof initResult.capabilities !== 'object' || Array.isArray(initResult.capabilities)
+        || !initResult.serverInfo || typeof initResult.serverInfo !== 'object' || Array.isArray(initResult.serverInfo)
+        || typeof initResult.serverInfo.name !== 'string' || !initResult.serverInfo.name.trim()) {
+      return {
+        name,
+        kind: check.kind,
+        ok: false,
+        durationMs: Date.now() - startedAt,
+        error: 'MCP initialize response missing valid result (protocolVersion, capabilities, serverInfo.name)',
+      };
+    }
+    const protocolVersion = sanitizeMcpDiagnostic(initResult.protocolVersion, 64);
+    const serverInfo = {
+      name: sanitizeMcpDiagnostic(initResult.serverInfo.name, 80),
+      ...(typeof initResult.serverInfo.version === 'string' && initResult.serverInfo.version.trim()
+        ? { version: sanitizeMcpDiagnostic(initResult.serverInfo.version, 64) }
+        : {}),
+    };
+    await client.handle({
+      connectionId,
+      frame: { jsonrpc: '2.0', method: 'notifications/initialized', params: {} },
+    }).catch(() => {});
+
+    const tools = [];
+    const seenCursors = new Set();
+    let cursor = undefined;
+    let truncated = false;
+    let nextId = 2;
+    for (let page = 0; page < MAX_MCP_TOOL_PAGES; page++) {
+      const listReply = await client.handle({
+        connectionId,
+        frame: {
+          jsonrpc: '2.0',
+          id: nextId++,
+          method: 'tools/list',
+          params: cursor ? { cursor } : {},
+        },
+      });
+      if (listReply?.error) {
+        return {
+          name,
+          kind: check.kind,
+          ok: false,
+          durationMs: Date.now() - startedAt,
+          protocolVersion,
+          serverInfo,
+          error: sanitizeMcpDiagnostic(listReply.error.message || 'MCP tools/list failed'),
+        };
+      }
+      if (!listReply?.result || typeof listReply.result !== 'object' || !Array.isArray(listReply.result.tools)) {
+        return {
+          name,
+          kind: check.kind,
+          ok: false,
+          durationMs: Date.now() - startedAt,
+          protocolVersion,
+          serverInfo,
+          error: 'MCP tools/list response missing valid result.tools array',
+        };
+      }
+      for (const tool of listReply.result.tools) {
+        if (!tool || typeof tool !== 'object' || typeof tool.name !== 'string' || !tool.name.trim()) {
+          return {
+            name,
+            kind: check.kind,
+            ok: false,
+            durationMs: Date.now() - startedAt,
+            protocolVersion,
+            serverInfo,
+            error: 'MCP tools/list response contained a malformed tool entry',
+          };
+        }
+        tools.push(tool.name.trim());
+      }
+      const nextCursor = typeof listReply.result.nextCursor === 'string' && listReply.result.nextCursor
+        ? listReply.result.nextCursor
+        : undefined;
+      if (!nextCursor) break;
+      if (seenCursors.has(nextCursor)) {
+        return {
+          name,
+          kind: check.kind,
+          ok: false,
+          durationMs: Date.now() - startedAt,
+          protocolVersion,
+          serverInfo,
+          error: 'MCP tools/list returned a repeated pagination cursor',
+        };
+      }
+      seenCursors.add(nextCursor);
+      cursor = nextCursor;
+      if (page === MAX_MCP_TOOL_PAGES - 1) truncated = true;
+    }
+
+    return {
+      name,
+      kind: check.kind,
+      ok: true,
+      durationMs: Date.now() - startedAt,
+      protocolVersion,
+      serverInfo,
+      toolCount: tools.length,
+      tools,
+      ...(truncated ? { truncated: true } : {}),
+    };
+  } catch (err) {
+    return {
+      name,
+      kind: check.kind,
+      ok: false,
+      durationMs: Date.now() - startedAt,
+      error: sanitizeMcpDiagnostic(err?.message ?? 'MCP probe failed'),
+    };
+  } finally {
+    await client.closeAll().catch(() => {});
+  }
+}
+
+export async function checkLocalMcpServers({
+  configPath = null,
+  env = process.env,
+  cwd = process.cwd(),
+  timeoutMs = DEFAULT_MCP_CHECK_TIMEOUT_MS,
+  serverName = null,
+} = {}) {
+  const effectiveEnv = configPath
+    ? { ...env, CLAUDE_VPS_LOCAL_MCP_CONFIG: configPath }
+    : env;
+  const details = loadLocalMcpConfigWithDetails(effectiveEnv, { cwd });
+  const exists = details.explicit
+    ? details.configExists
+    : (details.configExists || details.claudeJsonExists);
+  const entries = Object.entries(details.servers);
+  const selected = serverName
+    ? entries.filter(([name]) => name === serverName)
+    : entries;
+  if (serverName && selected.length === 0) {
+    const searched = details.explicit
+      ? details.configPath
+      : `${details.claudeJsonPath} / ${details.configPath}`;
+    throw new Error(`未在本地 MCP 配置 (${searched}) 中找到服务 "${serverName}"`);
+  }
+  const results = [];
+  for (const [name, entry] of selected) {
+    const probed = await probeSingleLocalMcpServer(name, entry, { cwd, timeoutMs });
+    results.push({ ...probed, source: details.sources[name] ?? 'claude-vps' });
+  }
+  return {
+    ok: results.every(item => item.ok),
+    configPath: details.configPath,
+    exists,
+    configExists: details.configExists,
+    claudeJsonPath: details.claudeJsonPath,
+    claudeJsonExists: details.claudeJsonExists,
+    skipped: details.skipped,
+    servers: results,
+  };
+}
+
 async function main() {
   const { values, positionals: [action = 'help', ...unexpected] } = parseArgs({
     allowPositionals: true,
     options: {
       'shim-dir': { type: 'string' },
+      config: { type: 'string' },
+      server: { type: 'string' },
+      timeout: { type: 'string' },
+      json: { type: 'boolean', default: false },
       offline: { type: 'boolean', default: false },
       force: { type: 'boolean', default: false },
       help: { type: 'boolean', short: 'h' },
@@ -473,11 +695,58 @@ async function main() {
   });
 
   if (values.help || action === 'help') {
-    console.log('用法  node shim/manage-shim.mjs <install|status|uninstall> [--shim-dir <目录>] [--offline] [--force]');
+    console.log('用法  node shim/manage-shim.mjs <install|status|uninstall|mcp-check> [--shim-dir <目录>] [--offline] [--force] [--config <路径>] [--server <名称>] [--timeout <毫秒>] [--json]');
     return;
   }
-  if (unexpected.length || !['install', 'status', 'uninstall'].includes(action)) {
+  if (unexpected.length || !['install', 'status', 'uninstall', 'mcp-check'].includes(action)) {
     throw new Error('参数无效。运行 node shim/manage-shim.mjs --help 查看用法。');
+  }
+  if (action === 'mcp-check') {
+    const parsedTimeout = values.timeout ? Number(values.timeout) : DEFAULT_MCP_CHECK_TIMEOUT_MS;
+    if (!Number.isFinite(parsedTimeout) || parsedTimeout <= 0) {
+      throw new Error('--timeout 必须是大于 0 的毫秒数。');
+    }
+    const report = await checkLocalMcpServers({
+      configPath: values.config ?? null,
+      serverName: values.server ?? null,
+      timeoutMs: parsedTimeout,
+    });
+    if (values.json) {
+      console.log(JSON.stringify(report, null, 2));
+    } else if (!report.exists) {
+      console.log(`未发现本地 MCP 配置文件：${report.claudeJsonPath} / ${report.configPath}（跳过，无待检服务）。`);
+    } else if (report.servers.length === 0) {
+      const loadedFrom = [
+        report.claudeJsonExists ? report.claudeJsonPath : null,
+        report.configExists ? report.configPath : null,
+      ].filter(Boolean).join(', ');
+      console.log(`本地 MCP 配置文件已加载（${loadedFrom || report.configPath}），但无可用 mcpServers。`);
+    } else {
+      const loadedFrom = [
+        report.claudeJsonExists ? report.claudeJsonPath : null,
+        report.configExists ? report.configPath : null,
+      ].filter(Boolean).join(' + ');
+      console.log(`本地 MCP 体检：${loadedFrom || report.configPath}`);
+      for (const item of report.servers) {
+        const src = item.source ? `, ${item.source}` : '';
+        if (item.ok) {
+          const sample = item.tools.slice(0, 5).join(', ');
+          const extra = item.toolCount > 5 ? ` 等 ${item.toolCount} 个` : '';
+          const trunc = item.truncated ? ' [分页截断]' : '';
+          console.log(`  [PASS] ${item.name} (${item.kind}${src}, ${item.durationMs}ms, ${item.toolCount} tools${sample ? `: ${sample}${extra}` : ''})${trunc}`);
+        } else {
+          console.log(`  [FAIL] ${item.name} (${item.kind}${src}, ${item.durationMs}ms): ${item.error}`);
+        }
+      }
+      if (Array.isArray(report.skipped) && report.skipped.length > 0) {
+        console.log('已跳过条目：');
+        for (const s of report.skipped) {
+          console.log(`  [SKIP] ${s.name} (${s.source}): ${s.reason}`);
+        }
+      }
+    }
+    if (!report.ok) process.exitCode = 1;
+    return;
   }
   if (process.platform !== 'win32' || Number(process.versions.node.split('.')[0]) < 24) {
     throw new Error('此工具需要 Windows 和 Node.js 24 或更新版本。');

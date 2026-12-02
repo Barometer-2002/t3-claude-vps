@@ -5,6 +5,45 @@ import {promisify} from 'node:util';
 const exec=promisify(execFile);
 const git=async(cwd,args)=>(await exec('git',args,{cwd,windowsHide:true,maxBuffer:4*1024*1024})).stdout.trim();
 const bad=(code,message)=>{throw Object.assign(new Error(message),{code});};
+
+/**
+ * Fast filesystem-only Git worktree detection (no git subprocess overhead).
+ * Distinguishes main worktrees (.git directory) from linked worktrees (.git file pointing to gitdir).
+ */
+export async function detectGitWorktree(cwd){
+  let current;
+  try{current=await fs.realpath(cwd);}catch{return {isGitRepo:false,isLinkedWorktree:false,worktreeRoot:null,gitDir:null,gitCommonDir:null};}
+  for(;;){
+    const dotGit=path.join(current,'.git');
+    let st=null;
+    try{st=await fs.lstat(dotGit);}catch(err){if(err?.code!=='ENOENT')throw err;}
+    if(st){
+      if(st.isDirectory()){
+        const gitDir=await fs.realpath(dotGit).catch(()=>dotGit);
+        return {isGitRepo:true,isLinkedWorktree:false,worktreeRoot:current,gitDir,gitCommonDir:gitDir};
+      }
+      if(st.isFile()){
+        const raw=await fs.readFile(dotGit,'utf8').catch(()=>'');
+        const match=raw.match(/^\s*gitdir:\s*(.+?)\s*$/m);
+        if(match){
+          const resolvedGitDir=path.resolve(current,match[1]);
+          const gitDir=await fs.realpath(resolvedGitDir).catch(()=>resolvedGitDir);
+          let gitCommonDir=gitDir;
+          const commonRaw=await fs.readFile(path.join(gitDir,'commondir'),'utf8').catch(()=>null);
+          if(commonRaw&&commonRaw.trim()){
+            const resolvedCommon=path.resolve(gitDir,commonRaw.trim());
+            gitCommonDir=await fs.realpath(resolvedCommon).catch(()=>resolvedCommon);
+          }
+          return {isGitRepo:true,isLinkedWorktree:true,worktreeRoot:current,gitDir,gitCommonDir};
+        }
+      }
+    }
+    const parent=path.dirname(current);
+    if(parent===current)break;
+    current=parent;
+  }
+  return {isGitRepo:false,isLinkedWorktree:false,worktreeRoot:null,gitDir:null,gitCommonDir:null};
+}
 function locations(state,info,id){if(!/^[a-zA-Z0-9_-]{1,80}$/.test(id??''))bad('INVALID_ID','Isolation requires a stable requestId');const root=path.join(state,'worktrees',info.projectId,id);return {root,file:path.join(root,'record.json'),cwd:path.join(root,'work')};}
 async function clean(cwd){if(await git(cwd,['status','--porcelain=v1','--untracked-files=all']))bad('WORKTREE_DIRTY','Commit or review changes before this operation; no files were overwritten');}
 async function identity(info){const root=await fs.realpath(await git(info.cwd,['rev-parse','--show-toplevel']));if(root.toLowerCase()!==(await fs.realpath(info.cwd)).toLowerCase())bad('NOT_REPOSITORY_ROOT','Select the Git repository root for isolated work');return git(info.cwd,['rev-parse','HEAD']);}

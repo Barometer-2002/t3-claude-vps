@@ -24,10 +24,11 @@
 | **5h / 7d 实时额度环 & 统计明细** | Shim 转发官方 `stream-json` 流，并在对话轮次结束按最小间隔主动向 VPS CLI 发送 `get_usage`，回传 `rate_limit_event` 更新顶部 5 小时 / 7 天额度环；累计令牌、平均缓存命中率、单轮费用与输出速率均完整显示。 |
 | **模型控制与 `textGeneration`** | 支持会话内热切换模型、`effort` / `ultracode` / `fastMode` 切换，以及 T3 自动生成会话标题、Commit 消息、PR 描述与 Review Guide。 |
 | **实时插话、分叉与回滚** | 完整支持运行中不断流实时插话（Active Steering）、会话分叉（`--fork-session`）、从指定历史轮次分叉以及 `--resume-session-at` 对话截断回滚；分叉与源会话共用当前 Windows 项目目录。 |
-| **原生工具卡片与 Diff 预览** | `stream-presenter.mjs` 把 `windows-workspace` 协议调用还原为 T3 原生 `Read`、`Edit`、`Write`、`Grep`、`Glob` 与 `Bash` 卡片，并在批准修改时展示局部上下文与 Diff 补丁（设置 `CLAUDE_VPS_RAW_TOOL_FRAMES=1` 可查看原始命令帧）。 |
+| **原生工具卡片与 Diff 预览** | 内置结构化工作区 MCP 工具（`mcp__windows-workspace__read/list/search/batch/edit/write`）与 `windows-workspace` CLI 共用同一套权限与 `stream-presenter.mjs` 展示层，统一还原为 T3 原生 `Read`、`Edit`、`Write`、`Grep`、`Glob` 与 `Bash` 卡片并在批准修改时展示 Diff 补丁（设 `CLAUDE_VPS_WORKSPACE_MCP=0` 可切回纯 CLI，`CLAUDE_VPS_RAW_TOOL_FRAMES=1` 可查看原始帧）。 |
+| **SSH 复用与多 Worktree 并行** | Windows 端提供带闲置自动退出的本机命名管道 SSH 复用守护（`ssh-mux.mjs` + 远端 `ssh-mux-server.mjs`），减少新会话、标题生成与探测的重复握手延迟（远端未升级时自动回退直连）；同时按规范化 Git Worktree 根目录隔离写锁，支持多 Worktree 并行修改互不阻塞，且同一 Worktree 内父子目录共享互斥锁。 |
 | **本机规则、`Skills` 与 Hooks** | 自动扫描 Windows 项目的 `AGENTS.md`、`CLAUDE.md`、`CLAUDE.local.md`、`.claude/rules/`；Shim 在输入 `/skill` 或 `/command` 时展开 Windows 本机 `.claude/{skills,commands}`（替换 `$ARGUMENTS`，不劫持内置命令）；并执行受支持的 `UserPromptSubmit` 与工作区命令 Hooks。 |
-| **本机 MCP 代理** | 拦截 `--mcp-config` 与动态 `mcp_set_servers`，由 Windows 进程内的 `LocalMcpHub` 连接本机 HTTP / SSE MCP 或拉起 Stdio MCP；URL、Headers、Auth Token 与 Env 全部留在 Windows，VPS 上仅通过 `mcp-local.py` 转发调用。 |
-| **图片与 PDF 附件** | `windows-workspace media` 按原字节导出到 VPS 会话缓存（单文件上限 5 MiB），Shim 维护 `.bridge-media` 到 Windows 源文件的映射，确保审批和读图预览卡片正常显示。详见 [附件与本机媒体](ATTACHMENTS.md)。 |
+| **本机 MCP 代理** | 默认自动只读继承你本机 `~/.claude.json` 中的 `mcpServers`（含匹配当前项目路径的 `projects[cwd].mcpServers`），并叠加 `%USERPROFILE%\.claude-vps\mcp-servers.json`（覆盖/按项 `null` 屏蔽）及宿主下发的 `--mcp-config` / `mcp_set_servers`；由 Windows 进程内的 `LocalMcpHub` 连接本机 Streamable HTTP MCP 或拉起 Stdio MCP（工具读写执行权限与本机原生一致），URL、Headers、Auth Token 与 Env 全部留在 Windows，VPS 上仅通过 `mcp-local.py` 转发调用。 |
+| **图片与 PDF 附件** | `windows-workspace media` 将图片/PDF 导出到 VPS 会话缓存（单文件上限 5 MiB；超 5 MiB 图片默认在 Windows 通过原生 `.NET System.Drawing` 或 `ffmpeg` 自动降采样为 JPEG 临时副本，大 PDF 支持 `pages` 分页或借本机 `qpdf`/`pypdf`/`pymupdf` 自动截取首页区间；无可用后端或仍超限时原件留在 Windows，原文件始终不变），Shim 维护 `.bridge-media` 到 Windows 源文件的映射，确保审批和读图预览卡片正常显示。详见 [附件与本机媒体](ATTACHMENTS.md)。 |
 
 ---
 

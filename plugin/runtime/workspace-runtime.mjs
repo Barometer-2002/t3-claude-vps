@@ -17,7 +17,7 @@ import {acquireWriter,withWriter,withWriters,writerStatus,reclaimJob} from './ta
 import {boundedLog} from './bounded-log.mjs';
 import {readJobOutput,jobOutputTail} from './job-output.mjs';
 import {searchWorkspace} from './workspace-search.mjs';
-import {workspaceIsolation} from './workspace-isolation.mjs';
+import {workspaceIsolation,detectGitWorktree} from './workspace-isolation.mjs';
 import {coordinatedAgent,writerScope} from './agent-coordination.mjs';
 import {spawnOwnedProcess,stopProcessTree} from './process-tree.mjs';
 import {boundedRead} from './bounded-file.mjs';
@@ -124,17 +124,26 @@ async function atomic(file, value) {
   try { await next; } finally { if (writeChains.get(file) === next) writeChains.delete(file); }
 }
 function safeId(value) { if (typeof value !== 'string' || !/^[a-zA-Z0-9_-]{1,100}$/.test(value)) fail('INVALID_ID', 'Identifiers may contain only letters, digits, - and _ (1-100 characters)'); return value; }
+let cachedMachineId = null;
+async function loadMachineId() {
+  if (cachedMachineId) return cachedMachineId;
+  await fs.mkdir(state, { recursive: true });
+  const machineFile = path.join(state, 'machine-id');
+  try { await fs.writeFile(machineFile, randomUUID(), { flag: 'wx' }); } catch (e) { if (e.code !== 'EEXIST') throw e; }
+  cachedMachineId = (await fs.readFile(machineFile, 'utf8')).trim();
+  return cachedMachineId;
+}
 export async function projectInfo(cwd) {
   if (!path.win32.isAbsolute(cwd)) fail('INVALID_PROJECT', 'Select an absolute Windows project directory');
   const real = await fs.realpath(cwd).catch(() => fail('PROJECT_MISSING', 'The selected Windows project does not exist'));
   if (!(await fs.stat(real)).isDirectory()) fail('INVALID_PROJECT', 'The selected Windows project is not a directory');
-  await fs.mkdir(state, { recursive: true });
-  const machineFile = path.join(state, 'machine-id');
-  try { await fs.writeFile(machineFile, randomUUID(), { flag: 'wx' }); } catch (e) { if (e.code !== 'EEXIST') throw e; }
-  const machineId = (await fs.readFile(machineFile, 'utf8')).trim();
+  const machineId = await loadMachineId();
   const key = real.replace(/[\\/]+$/, '').toLowerCase();
   const projectId = hash(machineId + '\n' + key);
-  return { machineId, machine: os.hostname(), projectId, cwd: real, key, name: path.basename(real) };
+  const worktree = await detectGitWorktree(real);
+  const lockKey = (worktree.worktreeRoot ?? real).replace(/[\\/]+$/, '').toLowerCase();
+  const writerId = lockKey === key ? projectId : hash(machineId + '\n' + lockKey);
+  return { machineId, machine: os.hostname(), projectId, writerId, worktree, cwd: real, key, name: path.basename(real) };
 }
 export async function verifyProject(cwd, expected) {
   const actual = await projectInfo(cwd);
@@ -288,10 +297,10 @@ async function launchJob(directory,id){
     fail('LOCAL_RUNNER_UNAVAILABLE',error.message+'. The command was not started.'+retry);
   }
 }
-async function startJob(info,ctx,request,signal) {
+async function startJob(info,ctx,request,signal,preloadedEnvironment=null) {
   const id=safeId(request.requestId), directory=path.join(state,'jobs',info.projectId,id);
   const turnCancelled=()=>signal?.aborted||(ctx.turnId&&cancelledTurns.get(ctx.sessionId)===ctx.turnId);
-  const environment=await projectEnvironment(info.cwd);
+  const environment=preloadedEnvironment??await projectEnvironment(info.cwd);
   const workingDirectory=await projectPath(info,request.workingDirectory??'.');
   const spec={project:info,sessionId:ctx.sessionId,parentThread:ctx.parentThread,turnId:ctx.turnId,requestId:id,script:request.script,executable:request.executable,args:request.args,artifacts:request.artifacts ?? [],workingDirectory,environment:environment.env};
   if (!(typeof spec.script==='string' && spec.script.length) && !(typeof spec.executable==='string' && Array.isArray(spec.args) && spec.args.every(x=>typeof x==='string'))) fail('INVALID_COMMAND','run requires a PowerShell script or executable and string args');
@@ -300,6 +309,14 @@ async function startJob(info,ctx,request,signal) {
   const fingerprint=hash(JSON.stringify({projectId:info.projectId,requestId:id,script:spec.script,executable:spec.executable,args:spec.args,artifacts:spec.artifacts,...(request.workingDirectory?{workingDirectory}:{} )}));
   await ensureBroker().catch(()=>fail('LOCAL_RUNNER_UNAVAILABLE','The persistent Windows task runner is unavailable; no command was submitted'));
   await fs.mkdir(path.dirname(directory),{recursive:true});
+  const scopesDir=path.join(state,'job-scopes');
+  await fs.mkdir(scopesDir,{recursive:true}).catch(()=>{});
+  await atomic(path.join(scopesDir,`${info.projectId}.json`),{
+    projectId:info.projectId,
+    writerId:info.writerId??info.projectId,
+    cwd:info.cwd,
+    worktreeRoot:info.worktree?.worktreeRoot??info.cwd,
+  }).catch(()=>{});
   let created=false;
   try {await fs.mkdir(directory);created=true;} catch(e){if(e.code!=='EEXIST')throw e;}
   if(created){
@@ -334,7 +351,10 @@ async function runJob(directory){
   const heartbeat=path.join(directory,'heartbeat-'+status.runnerToken);await fs.writeFile(heartbeat,'');
   const beat=setInterval(()=>{const now=new Date();void fs.utimes(heartbeat,now,now).catch(()=>{});},1000);
   let queued=false,lease;
-  try{lease=await acquireWriter(state,await writerScope(state,info.projectId,spec.parentThread),{kind:'job',requestId:spec.requestId,job:{projectId:info.projectId,runnerToken:status.runnerToken},waitMs:24*60*60*1000,
+  const lockId=info.writerId??info.projectId;
+  const scope=await writerScope(state,lockId,spec.parentThread);
+  const allowIds=scope!==lockId?new Set([lockId]):undefined;
+  try{lease=await acquireWriter(state,scope,{kind:'job',requestId:spec.requestId,worktreeRoot:info.worktree?.worktreeRoot??info.cwd,allowIds,job:{projectId:info.projectId,runnerToken:status.runnerToken},waitMs:24*60*60*1000,
     isCancelled:()=>fs.access(path.join(directory,'cancel')).then(()=>true,()=>false),
     onWait:async()=>{if(!queued){queued=true;await atomic(path.join(directory,'status.json'),{...status,status:'queued',reason:'Waiting for the current project writer'});}}
   });}catch(e){clearInterval(beat);if(e.code==='CANCELLED'){await atomic(path.join(directory,'status.json'),{...status,status:'cancelled',completedAt:new Date().toISOString()});return;}throw e;}
@@ -440,12 +460,14 @@ async function evaluateExecutionGate({ info, ctx, environment, request, mode, sk
   return decision;
 }
 
-export async function handle(request,{signal,batchApproved=false}={}){
+export async function handle(request,{signal,batchApproved=false,preloaded=null}={}){
   validateRequest(request);
   if(request.action==='batch'){
     const requests=readBatch(request);
-    const info=await verifyProject(request.cwd||process.cwd(),request.projectId),ctx=await contextFor(request,info);
-    const environment=await projectEnvironment(info.cwd),mode=ctx.permissionMode??environment.defaultMode??'default';
+    const info=preloaded?.info??await verifyProject(request.cwd||process.cwd(),request.projectId);
+    const ctx=preloaded?.ctx??await contextFor(request,info);
+    const environment=preloaded?.environment??await projectEnvironment(info.cwd);
+    const mode=ctx.permissionMode??environment.defaultMode??'default';
     const key=operationApprovalKey(request);
     const preflighted=ctx.sessionId?takePreflight(ctx.sessionId,key):null;
     const itemDecisions=[];
@@ -459,16 +481,18 @@ export async function handle(request,{signal,batchApproved=false}={}){
     if(needsAsk&&ctx.enforceAskApprovals&&!consumeApproval(ctx.sessionId,key)){
       fail('PERMISSION_DENIED',preflighted?.reason||itemDecisions.find(d=>d.decision==='ask')?.reason||'Explicit user approval is required for this batch operation.');
     }
-    return {bridge:'windows-workspace-v1',ok:true,data:await Promise.all(requests.map(r=>handle({...r,cwd:request.cwd,projectId:request.projectId,sessionId:request.sessionId},{signal,batchApproved:true})))};
+    const shared={info,ctx,environment};
+    return {bridge:'windows-workspace-v1',ok:true,data:await Promise.all(requests.map(r=>handle({...r,cwd:request.cwd,projectId:request.projectId,sessionId:request.sessionId},{signal,batchApproved:true,preloaded:shared})))};
   }
-  const info=await verifyProject(request.cwd||process.cwd(),request.projectId),ctx=await contextFor(request,info);
-  const environment=await projectEnvironment(info.cwd);
+  const info=preloaded?.info??await verifyProject(request.cwd||process.cwd(),request.projectId);
+  const ctx=preloaded?.ctx??await contextFor(request,info);
+  const environment=preloaded?.environment??await projectEnvironment(info.cwd);
   const mode=ctx.permissionMode??environment.defaultMode??'default';
   const decision=await evaluateExecutionGate({info,ctx,environment,request,mode,skipHooks:batchApproved});
   let data;
   try{
   switch(request.action){
-    case 'status': {const {token,...writer}=await writerStatus(state,info.projectId);data={project:info,writer,permissionMode:ctx.permissionMode??environment.defaultMode??'default',configurationFingerprint:environment.fingerprint,loadedRules:(await applicableRules(environment)).map(r=>r.path),capabilities:environment.capabilities.map(({id,description,path})=>({id,description,path})),compatibilityNotices:environment.warnings.filter(w=>w.kind!=='local-only'),localOnlySettings:environment.warnings.filter(w=>w.kind==='local-only'),jobs:await projectJobs(info),runner:await brokerRequest('ping').then(r=>({available:true,pid:r.pid}),e=>({available:false,error:e.message})),connection:'This response arrived through the current bridge; jobs persist independently of it.'};break;}
+    case 'status': {const {token,...writer}=await writerStatus(state,info.writerId??info.projectId);data={project:info,writer,permissionMode:ctx.permissionMode??environment.defaultMode??'default',configurationFingerprint:environment.fingerprint,loadedRules:(await applicableRules(environment)).map(r=>r.path),capabilities:environment.capabilities.map(({id,description,path})=>({id,description,path})),compatibilityNotices:environment.warnings.filter(w=>w.kind!=='local-only'),localOnlySettings:environment.warnings.filter(w=>w.kind==='local-only'),jobs:await projectJobs(info),runner:await brokerRequest('ping').then(r=>({available:true,pid:r.pid}),e=>({available:false,error:e.message})),connection:'This response arrived through the current bridge; jobs persist independently of it.'};break;}
     case 'info': {
       data={...info,instructions:await applicableRules(environment,request.path??'.'),capabilities:environment.capabilities,compatibility:environment.warnings.filter(w=>w.kind!=='local-only'),localOnlySettings:environment.warnings.filter(w=>w.kind==='local-only'),fingerprint:environment.fingerprint,permissionMode:ctx.permissionMode??environment.defaultMode??'default'};break;
     }
@@ -477,9 +501,15 @@ export async function handle(request,{signal,batchApproved=false}={}){
     case 'read': {const file=await projectPath(info,request.path),bytes=await boundedRead(file,2*1024*1024);const lines=textFile(bytes).split('\n');const rawOffset=request.startLine!==undefined?request.startLine-1:(request.offset??0);const rawLimit=request.endLine!==undefined?(request.endLine-(request.startLine??1)+1):(request.limit??300);const offset=Math.max(0,Number(rawOffset)||0),limit=Math.min(1000,Math.max(1,Number(rawLimit)||300));data={path:file,sha256:hash(bytes),offset,totalLines:lines.length,content:lines.slice(offset,offset+limit).join('\n'),truncated:offset+limit<lines.length};break;}
     case 'list': {const root=await projectPath(info,request.path);const entries=await fs.readdir(root,{withFileTypes:true});const visible=entries.filter(x=>{const d=permissionDecision(environment,{...request,path:path.join(root,x.name)},ctx.permissionMode??environment.defaultMode);return d.decision!=='deny'&&(d.decision!=='ask'||d.reason===decision.reason);});data={path:root,entries:visible.map(x=>({name:x.name,kind:x.isDirectory()?'directory':x.isFile()?'file':'link'})),excludedEntries:entries.length-visible.length};break;}
     case 'search': {const root=await projectPath(info,request.path);data=await searchWorkspace({state,info,environment,mode:ctx.permissionMode??environment.defaultMode,root},request);break;}
-    case 'write': case 'edit': data=await withWriter(state,await writerScope(state,info.projectId,ctx.parentThread),{kind:request.action,requestId:request.requestId},()=>saveFile(info,ctx,request));break;
+    case 'write': case 'edit': {
+      const lockId=info.writerId??info.projectId;
+      const primaryLock=await writerScope(state,lockId,ctx.parentThread);
+      const allowIds=primaryLock!==lockId?new Set([lockId]):undefined;
+      data=await withWriter(state,primaryLock,{kind:request.action,requestId:request.requestId,worktreeRoot:info.worktree?.worktreeRoot??info.cwd,allowIds},()=>saveFile(info,ctx,request));
+      break;
+    }
     case 'artifact': data=await artifact(info,ctx,request.path);break;
-    case 'run': data=await startJob(info,ctx,request,signal);break;
+    case 'run': data=await startJob(info,ctx,request,signal,environment);break;
     case 'job': {
       if(!['status','cancel','output','reclaim'].includes(request.operation??'status'))fail('INVALID_JOB_OPERATION','Use status, cancel, output or reclaim');
       const directory=path.join(state,'jobs',info.projectId,safeId(request.requestId));
@@ -494,9 +524,17 @@ export async function handle(request,{signal,batchApproved=false}={}){
     case 'jobs': data=await projectJobs(info);break;
     case 'isolation': {
       if(request.operation==='status'){data=await workspaceIsolation(state,info,request);break;}
-      const ids=[info.projectId];
-      if(request.operation==='apply'){const candidate=await workspaceIsolation(state,info,{...request,operation:'status'});ids.push((await projectInfo(candidate.cwd)).projectId);}
-      data=await withWriters(state,ids,{kind:'isolation',requestId:request.requestId},()=>workspaceIsolation(state,info,request));break;
+      const sourceLockId=info.writerId??info.projectId;
+      const ids=[sourceLockId];
+      const worktreeRootsById={[sourceLockId]:info.worktree?.worktreeRoot??info.cwd};
+      if(request.operation==='apply'){
+        const candidate=await workspaceIsolation(state,info,{...request,operation:'status'});
+        const candidateInfo=await projectInfo(candidate.cwd);
+        const candidateLockId=candidateInfo.writerId??candidateInfo.projectId;
+        ids.push(candidateLockId);
+        worktreeRootsById[candidateLockId]=candidateInfo.worktree?.worktreeRoot??candidateInfo.cwd;
+      }
+      data=await withWriters(state,ids,{kind:'isolation',requestId:request.requestId,worktreeRoot:info.worktree?.worktreeRoot??info.cwd,worktreeRootsById},()=>workspaceIsolation(state,info,request));break;
     }
     case 'agent': {
       if(ctx.agentAvailable===false)fail('AGENT_BRIDGE_UNAVAILABLE','windows-agent requires an active CodexHost Desktop session; in standalone T3 Code / ACP mode use native subagent or t3-code MCP tools instead.');
@@ -530,22 +568,24 @@ export async function handle(request,{signal,batchApproved=false}={}){
   const hooks=await runHooks(environment,'PostToolUse',{session_id:ctx.sessionId,tool_name:operation(request,info.cwd).tool,tool_input:operation(request,info.cwd).input,tool_response:data}).catch(error=>[{warning:'Operation completed, but PostToolUse hook failed: '+error.message}]);
   return {bridge:'windows-workspace-v1',ok:true,projectId:info.projectId,cwd:info.cwd,data,...(hooks.length?{hookResults:hooks}:{})};
 }
-export async function control(request){
+export async function control(request,{preloaded=null}={}){
   validateRequest(request,{internal:true});
   const scope=Object.fromEntries(['cwd','projectId','sessionId','parentThread','bridgeRequestId','turnId'].filter(key=>request[key]!==undefined).map(key=>[key,request[key]]));
-  const info=await verifyProject(request.cwd,request.projectId);
+  const info=preloaded?.info??await verifyProject(request.cwd,request.projectId);
   if(request.action==='prepare-steer'){
     const ctx=await contextFor(request,info);if(!ctx.sessionId||ctx.turnId!==request.turnId)fail('INVALID_STEER_TARGET','追加指令不属于当前本机轮次');
-    const environment=await control({...scope,action:'environment'});
-    const hooks=await control({...scope,action:'lifecycle',event:'UserPromptSubmit',payload:{prompt:request.prompt}});
+    const envObj=await projectEnvironment(info.cwd);
+    const environment=await control({...scope,action:'environment'},{preloaded:{info,ctx,environment:envObj}});
+    const hooks=await control({...scope,action:'lifecycle',event:'UserPromptSubmit',payload:{prompt:request.prompt}},{preloaded:{info,ctx,environment:envObj}});
     return {environment,hooks};
   }
   if(request.action==='prepare-turn'){
     // Same ordered operations and refusal points, one network request. A hook
     // failure leaves the native turn unsubmitted just as in the separate path.
-    await control({...scope,action:'turn'});
-    const environment=await control({...scope,action:'environment'});
-    const hooks=await control({...scope,action:'lifecycle',event:'UserPromptSubmit',payload:{prompt:request.prompt}});
+    await control({...scope,action:'turn'},{preloaded:{info}});
+    const envObj=await projectEnvironment(info.cwd);
+    const environment=await control({...scope,action:'environment'},{preloaded:{info,environment:envObj}});
+    const hooks=await control({...scope,action:'lifecycle',event:'UserPromptSubmit',payload:{prompt:request.prompt}},{preloaded:{info,environment:envObj}});
     return {environment,hooks};
   }
   if(request.action==='mcp'){
@@ -575,7 +615,7 @@ export async function control(request){
   }
   if(request.action==='cancel-jobs'){await contextFor(request,info);return cancelSessionJobs(request.sessionId,request.turnId);}
   if(request.action==='environment'){
-    const environment=await projectEnvironment(info.cwd),ctx=await contextFor(request,info);
+    const environment=preloaded?.environment??await projectEnvironment(info.cwd),ctx=preloaded?.ctx??await contextFor(request,info);
     const rules=await applicableRules(environment);
     ctx.presentedRules=rules.map(r=>r.path+':'+r.sha256);await atomic(path.join(state,'sessions',safeId(request.sessionId)+'.json'),ctx);
     const entries=[{id:'workspace',text:'Project: '+info.cwd+'\nRules apply within their scope; the current user request is authoritative.'},...rules.map(r=>({id:'rule:'+r.path+'|'+r.scope,text:'Rule '+r.path+' (scope '+r.scope+'):\n'+r.content})),{id:'catalog',text:(await environmentContext(environment,{includeRules:false})).replace(/^Configuration fingerprint: .*\n/m,'')}];
@@ -588,14 +628,16 @@ export async function control(request){
   if(request.action==='media-export'){const ctx=await contextFor(request,info),environment=await projectEnvironment(info.cwd);await evaluateExecutionGate({info,ctx,environment,request:{action:'media',path:request.path},mode:ctx.permissionMode??environment.defaultMode??'default',skipHooks:true});return exportMedia(info,ctx,request);}
   if(request.action==='preflight'){
     if(request.request?.action==='batch'){
-      const ctx=await contextFor(request,info);
-      const decisions=[];for(const item of readBatch(request.request))decisions.push(await control({...request,request:item}));
+      const ctx=preloaded?.ctx??await contextFor(request,info);
+      const environment=preloaded?.environment??await projectEnvironment(info.cwd);
+      const shared={info,ctx,environment};
+      const decisions=[];for(const item of readBatch(request.request))decisions.push(await control({...request,request:item},{preloaded:shared}));
       const priority=['deny','ask','inherit','allow'];const decision=priority.find(d=>decisions.some(v=>v.decision===d))??'deny';
       const reason=decisions.filter(d=>d.decision===decision).map(d=>d.reason).join('\n');
       recordPreflight(ctx.sessionId,operationApprovalKey(request.request),{decision,reason});
       return {decision,reason,additionalContext:[...new Set(decisions.map(d=>d.additionalContext??'').filter(Boolean))].join('\n')};
     }
-    const ctx=await contextFor(request,info),environment=await projectEnvironment(info.cwd),operationRequest=request.request;
+    const ctx=preloaded?.ctx??await contextFor(request,info),environment=preloaded?.environment??await projectEnvironment(info.cwd),operationRequest=request.request;
     if(!operationRequest||typeof operationRequest.action!=='string')fail('INVALID_OPERATION','Missing structured Windows operation');
     const mode=request.permissionMode??ctx.permissionMode??environment.defaultMode??'default';
     await setMode(request.sessionId,mode);
@@ -610,7 +652,7 @@ export async function control(request){
     // turn instead of riding along with every tool call.
     return {...decision,additionalContext:[...unseen.map(r=>'Applicable local rule '+r.path+':\n'+r.content),...hooks.map(h=>h.hookSpecificOutput?.additionalContext??h.additionalContext??'')].filter(Boolean).join('\n')};
   }
-  if(request.action==='lifecycle'){await contextFor(request,info);return runHooks(await projectEnvironment(info.cwd),request.event,{session_id:request.sessionId,...request.payload});}
+  if(request.action==='lifecycle'){await (preloaded?.ctx?Promise.resolve(preloaded.ctx):contextFor(request,info));return runHooks(preloaded?.environment??await projectEnvironment(info.cwd),request.event,{session_id:request.sessionId,...request.payload});}
   fail('UNKNOWN_CONTROL','Unsupported bridge control operation');
 }
 function readBatch(request){

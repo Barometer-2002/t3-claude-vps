@@ -87,11 +87,32 @@ Playwright 常见调优字段：
 
 ---
 
+## 本机 MCP 自动复用与自定义清单
+
+共享 Shim 默认**只读自动复用**你本机 `~/.claude.json` 中的 `mcpServers`（含顶层全局配置及与当前项目路径匹配的 `projects[cwd].mcpServers`，不修改 `~/.claude.json`，且仅在 Windows 本机通过 `LocalMcpHub` 代理执行，不把 URL/鉴权头/凭据发往 VPS），同时叠加 `%USERPROFILE%\.claude-vps\mcp-servers.json`（或 `CLAUDE_VPS_LOCAL_MCP_CONFIG`）与宿主下发的 `--mcp-config` / `mcp_set_servers`：
+
+- **合并优先级**：`~/.claude.json` 全局 `mcpServers` → `~/.claude.json` 匹配当前项目的 `projects[cwd].mcpServers` → `~/.claude-vps/mcp-servers.json` 覆盖层 → 宿主动态 `--mcp-config` / `mcp_set_servers`。
+- **支持传输**：`stdio` 与 Streamable HTTP（`http`）；从 `~/.claude.json` 自动导入时遇到不支持的 `sse`、`sdk` 或保留名条目会自动跳过并输出提示，不会阻断会话。
+- **按项屏蔽或全局关闭**：可在 `~/.claude-vps/mcp-servers.json` 中将某个服务设为 `null` 或 `{ "disabled": true }` 单独屏蔽，或设置 `CLAUDE_VPS_IMPORT_CLAUDE_MCP=0` 关闭 `~/.claude.json` 自动导入。
+- **安全边界**：仅自动读取用户自己的 `~/.claude.json`，不会自动执行第三方代码仓库内的 `.mcp.json`。
+- **凭据不出机**：`command`、`args`、`env`、`url`、`headers` 均仅在 Windows 本机使用，VPS 端只收到 `mcp-local.py --server <name>` 存根。
+- **配置模板**：参考 [examples/mcp-servers.example.json](../examples/mcp-servers.example.json)。
+- **一键连通体检**：运行 `node .\shim\manage-shim.mjs mcp-check`（支持 `--config <路径>`、`--server <名称>`、`--timeout <毫秒>`、`--json`），在进对话前直接验证所有已加载本机 MCP（含来源标注）能否完成 `initialize` 握手与 `tools/list`。
+
+---
+
 ## 本机环境变量参考
 
 | 环境变量 | 说明 |
 | --- | --- |
 | `CLAUDE_VPS_CONFIG` | 显式覆盖连接配置文件路径。 |
+| `CLAUDE_VPS_LOCAL_MCP_CONFIG` | 显式指定自定义本机 MCP JSON 文件路径（默认 `%USERPROFILE%\.claude-vps\mcp-servers.json`；显式指定时默认不再自动混入 `~/.claude.json`，文件不存在时立即报错）。 |
+| `CLAUDE_VPS_IMPORT_CLAUDE_MCP` | 控制是否自动只读导入本机 `~/.claude.json` 中的 `mcpServers`（默认开启；设为 `0` 关闭，配合显式 `CLAUDE_VPS_LOCAL_MCP_CONFIG` 时设为 `1` 可强制合并）。 |
+| `CLAUDE_VPS_MEDIA_AUTO_COMPRESS` | 设为 `0` 可关闭超 5 MiB 图片/PDF 的自动压缩与分页预处理（默认开启，原文件始终保持不变）。 |
+| `CLAUDE_VPS_WORKSPACE_MCP` | 控制内置结构化工作区 MCP 工具（`mcp__windows-workspace__*`）：T3 原生与独立模式默认开启（设 `0` 可关闭并回退纯 `Bash windows-workspace`），ACP 模式（`CLAUDE_VPS_ACP=1`）默认关闭（设 `1` 可显式开启）。 |
+| `CLAUDE_VPS_WORKSPACE_SNAPSHOT` | 设为 `0` 可关闭会话首轮自动注入的 2 层目录树与 Git 状态摘要（默认开启，严格限长 4 KiB）。 |
+| `CLAUDE_VPS_SSH_MUX` | 设为 `0` 可关闭 Windows 本机常驻 SSH 连接复用守护进程，强制每次直连拉起 `ssh.exe`（默认开启，远端未部署 `ssh-mux-server.mjs` 时自动无感回退）。 |
+| `CLAUDE_VPS_SSH_MUX_IDLE_MS` | 自定义 SSH 复用守护进程的闲置自动退出时长（毫秒，默认 `600000` 即 10 分钟）。 |
 | `CLAUDE_VPS_PLUGIN_DIR` | 覆盖核心插件根目录（默认 `%USERPROFILE%\.codexhost\plugins\claude-vps`）。 |
 | `CLAUDE_VPS_SHIM_DIR` | 自定义共享 Shim 目录（默认 `%USERPROFILE%\.claude-vps\shim`）。 |
 | `CLAUDE_VPS_ACP_DIR` | 自定义 ACP 包装器目录（默认 `%USERPROFILE%\.claude-vps\acp`）。 |

@@ -8,6 +8,54 @@ const projectIdPattern=/^[a-f0-9]{64}$/;
 const uuidPattern=/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
 const finalJobStatuses=new Set(['succeeded','failed','cancelled']);
 function directory(root,id){if(!projectIdPattern.test(id))throw new Error('Invalid project identity');return path.join(root,'writers',id);}
+function normPath(p){if(typeof p!=='string'||!p.trim())return null;const r=path.resolve(p);return process.platform==='win32'?r.toLowerCase():r;}
+function pathInside(parent,child){const a=normPath(parent),b=normPath(child);if(!a||!b)return false;const rel=path.relative(a,b);return rel===''||(rel!=='..'&&!rel.startsWith('..'+path.sep)&&!path.isAbsolute(rel));}
+function pathsOverlap(a,b){return pathInside(a,b)||pathInside(b,a);}
+function delegationCwd(record){
+  if(typeof record?.cwd==='string'&&record.cwd.trim())return record.cwd;
+  const argv=Array.isArray(record?.argv)?record.argv:[];
+  for(let i=0;i<argv.length;i++){
+    if(argv[i]==='--cwd'&&typeof argv[i+1]==='string')return argv[i+1];
+    if(typeof argv[i]==='string'&&argv[i].startsWith('--cwd='))return argv[i].slice(6);
+  }
+  return null;
+}
+async function findConflictingWorktreeWriter(root,id,{worktreeRoot,allowIds=null}={}){
+  if(!worktreeRoot)return null;
+  const writersDir=path.join(root,'writers');
+  const names=await fs.readdir(writersDir).catch(e=>e.code==='ENOENT'?[]:Promise.reject(e));
+  for(const otherId of names){
+    if(otherId===id||!projectIdPattern.test(otherId))continue;
+    if(allowIds?.has(otherId))continue;
+    const otherOwner=await writerStatus(root,otherId).catch(()=>({locked:true,status:'owner-unknown'}));
+    if(!otherOwner.locked)continue;
+    if(otherOwner.kind==='job'&&await reclaimStoppedJob(root,otherId,directory(root,otherId),otherOwner).catch(()=>false))continue;
+    if(typeof otherOwner.worktreeRoot==='string'&&otherOwner.worktreeRoot.trim()){
+      if(pathsOverlap(worktreeRoot,otherOwner.worktreeRoot))return otherOwner;
+      continue;
+    }
+    if(otherOwner.kind==='job'){
+      const jobProjectId=otherOwner.job?.projectId??otherId;
+      const spec=projectIdPattern.test(jobProjectId)&&/^[a-zA-Z0-9_-]{1,100}$/.test(otherOwner.requestId??'')
+        ? await fs.readFile(path.join(root,'jobs',jobProjectId,otherOwner.requestId,'request.json'),'utf8').then(JSON.parse).catch(()=>null)
+        : null;
+      const jobScope=spec?.project?.worktree?.worktreeRoot??spec?.project?.cwd??null;
+      if(jobScope&&!pathsOverlap(worktreeRoot,jobScope))continue;
+      return otherOwner;
+    }
+    if(otherOwner.kind==='agent'){
+      const record=/^[a-zA-Z0-9_-]{1,100}$/.test(otherOwner.requestId??'')
+        ? await fs.readFile(path.join(root,'delegations',otherId,otherOwner.requestId+'.json'),'utf8').then(JSON.parse).catch(()=>null)
+        : null;
+      const agentScope=delegationCwd(record);
+      if(agentScope&&!pathsOverlap(worktreeRoot,agentScope))continue;
+      return otherOwner;
+    }
+    // Pre-upgrade lock without worktreeRoot metadata: wait conservatively while its owner process is alive.
+    if(!otherOwner.pid||!runnerExited(otherOwner.pid))return otherOwner;
+  }
+  return null;
+}
 export async function writerStatus(root,id){
   const dir=directory(root,id);
   try{return {...JSON.parse(await fs.readFile(path.join(dir,'owner.json'),'utf8')),locked:true};}
@@ -89,24 +137,53 @@ export async function reclaimJob(root,projectId,requestId,{confirmedNoDescendant
   }
   return {requestId, status:finalJobStatuses.has(status.status)?status.status:(launched?'failed':'cancelled'), retiredWriter:id+'.recovered-'+owner.token};
 }
-export async function acquireWriter(root,id,{kind='operation',requestId,job,waitMs=10000,isCancelled=()=>false,onWait=()=>{}}={}){
+export async function acquireWriter(root,id,{kind='operation',requestId,job,worktreeRoot,allowIds=null,waitMs=10000,isCancelled=()=>false,onWait=()=>{}}={}){
   const dir=directory(root,id),deadline=Date.now()+waitMs;await fs.mkdir(path.dirname(dir),{recursive:true});
   for(;;){
     if(await isCancelled())throw Object.assign(new Error('Cancelled while waiting for the project writer'),{code:'CANCELLED'});
-    try{await fs.mkdir(dir);break;}catch(e){if(e.code!=='EEXIST')throw e;}
+    let created=false;
+    try{await fs.mkdir(dir);created=true;}catch(e){if(e.code!=='EEXIST')throw e;}
+    if(created){
+      let conflict=null;
+      try{
+        conflict=worktreeRoot?await findConflictingWorktreeWriter(root,id,{worktreeRoot,allowIds}):null;
+      }catch(err){
+        await fs.rmdir(dir).catch(()=>{});
+        throw err;
+      }
+      if(!conflict)break;
+      await fs.rmdir(dir).catch(()=>{});
+      await onWait(conflict);
+      if(Date.now()>=deadline){
+        const scopeHint=conflict?.worktreeRoot?` (${conflict.worktreeRoot})`:(worktreeRoot?` (${worktreeRoot})`:'');
+        throw Object.assign(new Error(`Another managed task owns this worktree${scopeHint}. Query its original task or use an isolated Git worktree; no write ran.`),{code:'PROJECT_WRITE_BUSY',owner:conflict});
+      }
+      await sleep(Math.min(100,Math.max(1,deadline-Date.now())));
+      continue;
+    }
     const owner=await writerStatus(root,id);
     if(await reclaimStoppedJob(root,id,dir,owner))continue;
     await onWait(owner);
-    if(Date.now()>=deadline)throw Object.assign(new Error('Another managed task owns this project. Query its original task or use an isolated worktree; no write ran.'),{code:'PROJECT_WRITE_BUSY',owner});
+    if(Date.now()>=deadline){
+      const scopeHint=owner?.worktreeRoot?` (${owner.worktreeRoot})`:'';
+      throw Object.assign(new Error(`Another managed task owns this worktree${scopeHint}. Query its original task or use an isolated Git worktree; no write ran.`),{code:'PROJECT_WRITE_BUSY',owner});
+    }
     await sleep(Math.min(100,Math.max(1,deadline-Date.now())));
   }
-  const owner={token:randomUUID(),pid:process.pid,kind,requestId,...(job?{job}:{}),createdAt:new Date().toISOString()};
+  const owner={token:randomUUID(),pid:process.pid,kind,requestId,...(worktreeRoot?{worktreeRoot}:{}),...(job?{job}:{}),createdAt:new Date().toISOString()};
   try{await fs.writeFile(path.join(dir,'owner.json'),JSON.stringify(owner),{flag:'wx'});}catch(e){await fs.rmdir(dir).catch(()=>{});throw e;}
   return {...owner,release:()=>releaseWriter(root,id,owner.token)};
 }
 export async function withWriter(root,id,options,fn){const lease=await acquireWriter(root,id,options);try{return await fn();}finally{await lease.release();}}
 export async function withWriters(root,ids,options,fn){
- const leases=[];
- try{for(const id of [...new Set(ids)].sort())leases.push(await acquireWriter(root,id,options));return await fn();}
+ const leases=[],heldIds=new Set(options?.allowIds??[]),rootsById=options?.worktreeRootsById??null;
+ try{
+  for(const id of [...new Set(ids)].sort()){
+   const resolvedRoot=rootsById?.[id]??options?.worktreeRoot;
+   leases.push(await acquireWriter(root,id,{...options,worktreeRoot:resolvedRoot,allowIds:new Set(heldIds)}));
+   heldIds.add(id);
+  }
+  return await fn();
+ }
  finally{const results=await Promise.allSettled(leases.reverse().map(lease=>lease.release()));const errors=results.filter(r=>r.status==='rejected').map(r=>r.reason);if(errors.length)throw new AggregateError(errors,'One or more project writer releases could not be confirmed');}
 }

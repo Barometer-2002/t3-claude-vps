@@ -31,6 +31,9 @@ export function validateRequest(request,{internal=false,permission=false}={}){
     if(request.offset!==undefined&&(request.startLine!==undefined||request.endLine!==undefined))bad('Cannot combine offset with startLine or endLine');
     if(request.limit!==undefined&&request.endLine!==undefined)bad('Cannot combine limit with endLine');
   }
+  if((request.action==='media'||request.action==='media-export')&&request.pages!==undefined){
+    if(request.pages.length>64||!/^[1-9]\d*(?:-[1-9]\d*)?(?:,[1-9]\d*(?:-[1-9]\d*)?)*$/.test(request.pages))bad('pages must be a comma-separated 1-based page range like "1-5" or "1,3-4"');
+  }
   if(request.action==='batch')for(const item of request.requests){
     validateRequest(item);
     if(!['info','read','list','search'].includes(item.action)||Object.keys(schema.common).some(key=>key!=='action'&&key in item))bad('Batch accepts only bound read/list/search/info requests');

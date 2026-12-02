@@ -5,7 +5,7 @@ import path from 'node:path';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
 import { createSessionMirror } from './session-mirror.mjs';
-import { createAcpStreamTransformer, parseWorkspaceCommand } from './workspace-presenter.mjs';
+import { createAcpStreamTransformer, isJsonRpcResponse, parseWorkspaceCommand, typedRpcId } from './workspace-presenter.mjs';
 
 const acpDir = path.dirname(fileURLToPath(import.meta.url));
 const WRAPPER_VERSION = '1.0.0';
@@ -315,7 +315,7 @@ async function main() {
 
     if (msg && typeof msg === 'object' && typeof msg.method === 'string') {
       const cwd = typeof msg.params?.cwd === 'string' && msg.params.cwd.trim() ? msg.params.cwd.trim() : null;
-      const reqId = msg.id !== undefined && msg.id !== null ? String(msg.id) : null;
+      const reqId = typedRpcId(msg.id);
       try {
         if (msg.method === 'session/list') {
           if (msg.params?.cwd !== undefined && typeof msg.params.cwd !== 'string') {
@@ -371,9 +371,9 @@ async function main() {
     try {
       parsed = JSON.parse(line);
     } catch {}
-    if (parsed && typeof parsed === 'object' && parsed.id !== undefined && parsed.id !== null) {
-      const reqId = String(parsed.id);
-      if (pendingMirrorOps.has(reqId)) {
+    if (isJsonRpcResponse(parsed)) {
+      const reqId = typedRpcId(parsed.id);
+      if (reqId !== null && pendingMirrorOps.has(reqId)) {
         const pending = pendingMirrorOps.get(reqId);
         pendingMirrorOps.delete(reqId);
         if (!parsed.error) {

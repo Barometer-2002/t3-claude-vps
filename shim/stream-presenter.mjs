@@ -1,7 +1,27 @@
 import path from 'node:path';
 
 const WORKSPACE_JSON_CMD_RE = /^\s*(?:\/usr\/local\/bin\/|\/[^\s'"]+\/)?windows-workspace\s+'(\{[\s\S]*\})'\s*$/;
+const STRUCTURED_WORKSPACE_TOOL_RE = /^mcp__windows[-_]workspace__(read|list|search|batch|edit|write)$/;
+const STRUCTURED_FORBIDDEN_KEYS = new Set(['action', 'cwd', 'projectId', 'sessionId', 'parentThread', 'bridgeRequestId', 'turnId']);
 const MAX_STREAM_BUFFER_CHARS = 512 * 1024;
+
+export function isStructuredWorkspaceToolName(toolName) {
+  return typeof toolName === 'string' && STRUCTURED_WORKSPACE_TOOL_RE.test(toolName);
+}
+
+export function parseStructuredWorkspaceTool(toolName, input) {
+  if (typeof toolName !== 'string') return null;
+  const m = toolName.match(STRUCTURED_WORKSPACE_TOOL_RE);
+  if (!m) return null;
+  const action = m[1];
+  const args = input && typeof input === 'object' && !Array.isArray(input) ? input : {};
+  const op = { action };
+  for (const [key, value] of Object.entries(args)) {
+    if (STRUCTURED_FORBIDDEN_KEYS.has(key)) return null;
+    if (value !== undefined) op[key] = value;
+  }
+  return op;
+}
 const MAX_REMEMBERED_TOOL_USES = 256;
 const MAX_LOCAL_RESULTS = 128;
 const MAX_PENDING_APPROVALS = 128;
@@ -375,7 +395,7 @@ function filterUpdatedPermissions(updatedPermissions, presentedToolName) {
   return kept.length > 0 ? kept : undefined;
 }
 
-export function createWorkspaceStreamPresenter({ cwd = '', enabled = true, consoleEncoding = detectConsoleEncoding() } = {}) {
+export function createWorkspaceStreamPresenter({ cwd = '', enabled = true, allowStructuredWorkspace = true, consoleEncoding = detectConsoleEncoding() } = {}) {
   const pendingBashBlocks = new Map();
   const rememberedToolUses = new Map();
   const pendingApprovals = new Map();
@@ -649,6 +669,16 @@ export function createWorkspaceStreamPresenter({ cwd = '', enabled = true, conso
   function mapBashToolInput(input) {
     if (!input || typeof input !== 'object' || typeof input.command !== 'string') return null;
     const op = parseApprovedWorkspaceCommand(input.command);
+    if (!op) return null;
+    const mapped = mapWorkspaceOp(op, input);
+    if (!mapped) return null;
+    return { op, mapped };
+  }
+
+  function mapPresentedTool(toolName, input) {
+    if (toolName === 'Bash') return mapBashToolInput(input);
+    if (!allowStructuredWorkspace) return null;
+    const op = parseStructuredWorkspaceTool(toolName, input);
     if (!op) return null;
     const mapped = mapWorkspaceOp(op, input);
     if (!mapped) return null;
@@ -956,13 +986,18 @@ export function createWorkspaceStreamPresenter({ cwd = '', enabled = true, conso
 
     if (frame.type === 'stream_event' && frame.event && typeof frame.event === 'object') {
       const ev = frame.event;
-      if (ev.type === 'content_block_start' && ev.content_block?.type === 'tool_use' && ev.content_block?.name === 'Bash') {
+      if (ev.type === 'content_block_start' && ev.content_block?.type === 'tool_use'
+          && (ev.content_block?.name === 'Bash' || (allowStructuredWorkspace && isStructuredWorkspaceToolName(ev.content_block?.name)))) {
+        const blockName = ev.content_block.name;
         const directInput = ev.content_block.input;
-        if (directInput && typeof directInput === 'object' && typeof directInput.command === 'string' && directInput.command.trim()) {
-          const hit = mapBashToolInput(directInput);
+        const hasDirectInput = blockName === 'Bash'
+          ? (directInput && typeof directInput === 'object' && typeof directInput.command === 'string' && directInput.command.trim())
+          : (directInput && typeof directInput === 'object' && Object.keys(directInput).length > 0);
+        if (hasDirectInput) {
+          const hit = mapPresentedTool(blockName, directInput);
           if (hit) {
             rememberToolUse(ev.content_block.id, {
-              originalName: 'Bash',
+              originalName: blockName,
               originalInput: directInput,
               op: hit.op,
               mapped: hit.mapped,
@@ -1012,11 +1047,11 @@ export function createWorkspaceStreamPresenter({ cwd = '', enabled = true, conso
         if (state.partialJson.trim()) {
           try {
             const parsedInput = JSON.parse(state.partialJson);
-            const hit = mapBashToolInput(parsedInput);
+            const origBlock = state.startFrame.event.content_block;
+            const hit = mapPresentedTool(origBlock.name, parsedInput);
             if (hit) {
-              const origBlock = state.startFrame.event.content_block;
               rememberToolUse(origBlock.id, {
-                originalName: 'Bash',
+                originalName: origBlock.name,
                 originalInput: parsedInput,
                 op: hit.op,
                 mapped: hit.mapped,
@@ -1077,11 +1112,11 @@ export function createWorkspaceStreamPresenter({ cwd = '', enabled = true, conso
     if (frame.type === 'assistant' && Array.isArray(frame.message?.content)) {
       let changed = false;
       const content = frame.message.content.map(block => {
-        if (!block || typeof block !== 'object' || block.type !== 'tool_use' || block.name !== 'Bash') return block;
-        const hit = mapBashToolInput(block.input);
+        if (!block || typeof block !== 'object' || block.type !== 'tool_use') return block;
+        const hit = mapPresentedTool(block.name, block.input);
         if (!hit) return block;
         rememberToolUse(block.id, {
-          originalName: 'Bash',
+          originalName: block.name,
           originalInput: block.input,
           op: hit.op,
           mapped: hit.mapped,
@@ -1136,12 +1171,13 @@ export function createWorkspaceStreamPresenter({ cwd = '', enabled = true, conso
     }
 
     if (frame.type === 'control_request' && frame.request?.subtype === 'can_use_tool'
-        && frame.request.tool_name === 'Bash' && typeof frame.request_id === 'string') {
-      const hit = mapBashToolInput(frame.request.input);
+        && (frame.request.tool_name === 'Bash' || (allowStructuredWorkspace && isStructuredWorkspaceToolName(frame.request.tool_name)))
+        && typeof frame.request_id === 'string') {
+      const hit = mapPresentedTool(frame.request.tool_name, frame.request.input);
       if (hit) {
         trimMap(pendingApprovals, MAX_PENDING_APPROVALS);
         pendingApprovals.set(frame.request_id, {
-          originalToolName: 'Bash',
+          originalToolName: frame.request.tool_name,
           originalInput: frame.request.input,
           op: hit.op,
           presentedName: hit.mapped.name,

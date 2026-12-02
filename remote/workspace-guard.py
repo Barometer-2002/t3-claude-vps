@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Native Claude PreToolUse hook: route project operations to Windows, not VPS."""
-import json, re, shlex, sys, subprocess, os, hashlib, importlib.util
+import json, re, shlex, sys, subprocess, os, hashlib
 from pathlib import Path
 from bridge_paths import ROOT, WORKSPACE_ROOT, WORKSPACE_COMMAND
+import bridge_socket
 WORKSPACE_NAMES=('windows-workspace','/usr/local/bin/windows-workspace',WORKSPACE_COMMAND)
 AGENT_NAMES=('windows-agent','/usr/local/bin/windows-agent',str(ROOT/'windows-agent'))
 WORKSPACE_PATTERN='(?:'+'|'.join(re.escape(x) for x in WORKSPACE_NAMES)+')'
@@ -16,9 +17,7 @@ def structured(command):
     normalized=re.sub(r'^\s*"\$CODEXHOST_CLI_PATH"','windows-agent',command or '')
     argv=shlex.split(normalized)
     if argv and argv[0] in WORKSPACE_NAMES:
-        spec=importlib.util.spec_from_file_location('workspace_request',str(ROOT/'workspace-request.py'))
-        module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module)
-        return module.parse(argv[1:])
+        return bridge_socket.parse_cli_argv(argv[1:])
     if argv and argv[0] in AGENT_NAMES:
         if argv[1:] and argv[1] in ('start','read','wait','cancel','list','resolve','native-read'):
             raise ValueError('Use action agent with official harness/delegate/thread argv, or explicit nativeAction; legacy shortcut syntax is not permission-mappable')
@@ -28,6 +27,11 @@ def structured(command):
 def preflight(operation,mode):
     request={'action':'preflight','request':operation}
     if isinstance(mode,str):request['permissionMode']=mode
+    endpoint=os.environ.get('WINDOWS_TOOL_SOCKET')
+    if endpoint:
+        bridge_socket.validate_request(request,internal=True)
+        bridge_socket.bind_request(request,internal=True)
+        return bridge_socket.socket_request(endpoint,request,internal=True,timeout=150)
     result=subprocess.run([WORKSPACE_COMMAND,'--internal','-'],input=json.dumps(request),capture_output=True,text=True,timeout=150)
     if result.returncode:raise ValueError(result.stderr[-2000:])
     return json.loads(result.stdout)
@@ -52,6 +56,9 @@ def permitted(command):
         return bool(argv and argv[0] in AGENT_NAMES+WORKSPACE_NAMES)
     except ValueError:
         return False
+
+WORKSPACE_MCP_RE = re.compile(r'^mcp__windows[-_]workspace__(read|list|search|batch|edit|write)$')
+WORKSPACE_MCP_FORBIDDEN_KEYS = {'action', 'cwd', 'projectId', 'sessionId', 'parentThread', 'bridgeRequestId', 'turnId'}
 
 def allowed_dynamic_mcp(tool_name):
     if not isinstance(tool_name, str) or not tool_name.startswith('mcp__'):
@@ -78,7 +85,7 @@ def allowed_dynamic_mcp(tool_name):
         return False
     return False
 
-if __name__ == '__main__':
+def main():
     try:
         request=json.load(sys.stdin)
         name=request.get('tool_name')
@@ -87,11 +94,11 @@ if __name__ == '__main__':
             raw_match=re.fullmatch(r"\s*"+WORKSPACE_PATTERN+r"\s+'(\{.*\})'\s*",raw_cmd,re.S)
             if raw_match and "'" in raw_match.group(1):
                 print(json.dumps({'hookSpecificOutput':{'hookEventName':'PreToolUse','permissionDecision':'deny','permissionDecisionReason':'JSON argument contains an unescaped single quote (\'). Replace single quotes inside JSON with \\u0027 and retry.'}}))
-                sys.exit(0)
+                return
             operation=structured(raw_cmd)
             if operation.get('action')=='agent' and os.environ.get('WINDOWS_AGENT_AVAILABLE')=='0':
                 print(json.dumps({'hookSpecificOutput':{'hookEventName':'PreToolUse','permissionDecision':'deny','permissionDecisionReason':'windows-agent requires an active CodexHost Desktop session; in standalone T3 Code / ACP mode use native subagent or t3-code MCP tools instead.'}}))
-                sys.exit(0)
+                return
             decision=preflight(operation,request.get('permission_mode'))
             output={'hookEventName':'PreToolUse'}
             if decision['decision'] in ('deny','ask','allow'):
@@ -106,7 +113,7 @@ if __name__ == '__main__':
             transcript=request.get('transcript_path')
             if isinstance(transcript,str) and transcript.endswith('.jsonl') and target.is_file() and target.is_relative_to((Path(transcript).with_suffix('')/'tool-results').resolve()):
                 print('{}')
-                sys.exit(0)
+                return
             inherited=False
             manifest=root/'.inherited.json'
             if not target.is_relative_to(root) and manifest.is_file():
@@ -117,6 +124,20 @@ if __name__ == '__main__':
             if (not target.is_relative_to(root) and not inherited) or not target.is_file() or target.suffix.lower() not in ('.png','.jpg','.jpeg','.webp','.gif','.pdf'):
                 raise ValueError('Native Read is limited to this chat\'s staged media. Use windows-workspace read for project text.')
             print('{}')
+        elif os.environ.get('WINDOWS_WORKSPACE_MCP') == '1' and isinstance(name, str) and WORKSPACE_MCP_RE.match(name):
+            ws_action = WORKSPACE_MCP_RE.match(name).group(1)
+            raw_input = request.get('tool_input') if isinstance(request.get('tool_input'), dict) else {}
+            forbidden = sorted(k for k in raw_input.keys() if k in WORKSPACE_MCP_FORBIDDEN_KEYS)
+            if forbidden:
+                raise ValueError('Structured workspace MCP arguments cannot specify reserved fields: ' + ', '.join(forbidden))
+            operation = {**{k: v for k, v in raw_input.items() if v is not None}, 'action': ws_action}
+            bridge_socket.validate_request(operation)
+            decision = preflight(operation, request.get('permission_mode'))
+            output = {'hookEventName': 'PreToolUse'}
+            if decision['decision'] in ('deny', 'ask', 'allow'):
+                output.update(permissionDecision=decision['decision'], permissionDecisionReason=decision['reason'])
+            if decision.get('additionalContext'): output['additionalContext'] = decision['additionalContext']
+            print(json.dumps({'hookSpecificOutput': output}))
         elif allowed_dynamic_mcp(name) or (isinstance(name,str) and name.startswith(('mcp__tavily__','mcp__playwright__'))):
             decision=preflight({'action':'mcp-call','tool':name,'arguments':request.get('tool_input',{})},request.get('permission_mode'))
             output={'hookEventName':'PreToolUse'}
@@ -132,3 +153,6 @@ if __name__ == '__main__':
             print(json.dumps({'hookSpecificOutput':{'hookEventName':'PreToolUse','permissionDecision':'deny','permissionDecisionReason':'This session operates a Windows project. Use windows-workspace with one single-quoted JSON argument, or the literal windows-agent CLI. Native VPS filesystem/shell operations are not this workspace. Use action info for project details.'}}))
     except Exception as error:
         print(json.dumps({'hookSpecificOutput':{'hookEventName':'PreToolUse','permissionDecision':'deny','permissionDecisionReason':str(error)}}))
+
+if __name__ == '__main__':
+    main()

@@ -25,6 +25,7 @@ const STANDALONE_CAPABILITIES = [
   'duplex-control',
   'duplex-tools',
   'local-mcp',
+  'structured-workspace-mcp',
   'account-usage',
 ];
 
@@ -82,6 +83,7 @@ let childReady = false;
 let allowedMcpFile = null;
 let allowedMcpServers = [];
 let pendingMcpUpdate = null;
+let structuredWorkspaceActive = false;
 const sessionTempFiles = [];
 const queuedStdinLines = [];
 let initializePromptParts = null;
@@ -121,6 +123,9 @@ function extractProxiedServersFromControl(msg) {
   if (!servers || typeof servers !== 'object' || Array.isArray(servers)) throw new Error('Invalid MCP server map');
   const names = [];
   for (const [name, cfg] of Object.entries(servers)) {
+    if (structuredWorkspaceActive && (name.toLowerCase() === 'windows-workspace' || name.toLowerCase() === 'windows_workspace')) {
+      throw new Error(`Custom MCP server "${name}" conflicts with built-in structured workspace MCP server "windows-workspace"`);
+    }
     const isLocalProxy = SERVER_NAME_RE.test(name) && cfg && cfg.type === 'stdio' && cfg.command === 'python3'
       && Object.keys(cfg).length === 3 && Array.isArray(cfg.args)
       && cfg.args.length === 3 && cfg.args[0] === path.join(bridgeRoot, 'mcp-local.py')
@@ -205,6 +210,7 @@ async function startClaude(params) {
     requestedTools = null,
     agentAvailable = false,
     client = 'unknown',
+    structuredWorkspaceMcp = true,
   } = params;
 
   const claudeCommand = (await readFile(path.join(bridgeRoot, 'claude-path'), 'utf8')).trim();
@@ -284,6 +290,18 @@ async function startClaude(params) {
     for (const name of initialSdkServers) {
       mcpServers[name] = { type: 'sdk', name };
     }
+    structuredWorkspaceActive = Boolean(!zeroTools && structuredWorkspaceMcp !== false);
+    if (structuredWorkspaceActive) {
+      const conflict = Object.keys(mcpServers).find(k => k.toLowerCase() === 'windows-workspace' || k.toLowerCase() === 'windows_workspace');
+      if (conflict) {
+        throw new Error(`Custom MCP server "${conflict}" conflicts with built-in structured workspace MCP server "windows-workspace" (set CLAUDE_VPS_WORKSPACE_MCP=0 to disable built-in workspace MCP or rename your server).`);
+      }
+      mcpServers['windows-workspace'] = {
+        type: 'stdio',
+        command: 'python3',
+        args: [path.join(bridgeRoot, 'mcp-workspace.py')],
+      };
+    }
     const mergedMcpConfig = JSON.stringify({ ...baseMcp, mcpServers });
 
     const baseSettings = await readJsonSafe(path.join(bridgeRoot, 'workspace-settings.json'), {});
@@ -333,6 +351,7 @@ async function startClaude(params) {
       CODEXHOST_CLI_PATH: agentCommand,
       ...toolEnv,
       WINDOWS_T3_MCP: '0',
+      WINDOWS_WORKSPACE_MCP: structuredWorkspaceActive ? '1' : '0',
       WINDOWS_ALLOWED_MCP_FILE: allowedMcpFile,
     };
   }

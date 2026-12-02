@@ -6,7 +6,9 @@ Claude Code 和它的登录状态在这台 VPS 上；用户选中的项目、文
 
 ## 调用方式
 
-Bash 只是传输通道。每次只发一条命令，参数是一个用单引号包住的 JSON：
+如果会话提供了结构化工作区 MCP 工具（`mcp__windows-workspace__read`、`list`、`search`、`batch`、`edit`、`write`），优先直接调用它们读写、搜索和修改文件（无需手拼 Shell 引号转义）。
+
+执行命令、任务管理、媒体、Artifact、Capability、Worktree 或在无结构化 MCP 工具的环境中，使用 `Bash` 通道——每次只发一条命令，参数是一个用单引号包住的 JSON：
 
     windows-workspace '{"action":"read","path":"README.md"}'
 
