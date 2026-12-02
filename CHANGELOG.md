@@ -2,6 +2,17 @@
 
 本 fork 的发行记录从 1.0.0 开始。文末保留上游基线及此前的发布历史。当前安装与兼容范围以 [安装指南](docs/SETUP.md) 和 [Fork 说明](docs/FORK_CHANGES.md) 为准。
 
+## 1.2.1 · 2026-12-02
+
+升级需要同时更新 Windows 端和 VPS 端。
+
+- **结构化工作区 MCP**：新增 [远端 MCP 服务](remote/mcp-workspace.py)，提供 `mcp__windows-workspace__read/list/search/batch/edit/write`，与 `windows-workspace` CLI 共用权限检查和工具卡片展示。T3 原生与独立模式默认开启，ACP 默认关闭（`CLAUDE_VPS_WORKSPACE_MCP`）。内置服务占用 `windows-workspace` 名称，同名的自定义 MCP 会报错。
+- **SSH 连接复用**：Windows 端常驻守护进程与 [远端复用服务](remote/ssh-mux-server.mjs) 共用一条 SSH 连接；确认请求未派发时回退直连，结果未知时不重放（`CLAUDE_VPS_SSH_MUX=0` 关闭）。
+- **按 Git Worktree 隔离写锁**：不同 Linked Worktree 的写操作和命令可以并行，同一 Worktree 的根目录与子目录仍然互斥。
+- **默认导入本机 MCP**：共享 Shim 现在默认只读导入 `~/.claude.json` 中的 `mcpServers`（含当前项目条目），其中的 Stdio 服务会在 Windows 本机启动；`CLAUDE_VPS_IMPORT_CLAUDE_MCP=0` 关闭。另支持 `~/.claude-vps/mcp-servers.json` 覆盖层，并新增 `manage-shim.mjs mcp-check` 连通检查。详见 [配置指南](docs/CONFIGURATION.md)。
+- **大图片与 PDF 预处理**：超过 5 MiB 的图片在 Windows 端压缩副本后传输，PDF 支持 `pages` 分页导出；原文件不变（`CLAUDE_VPS_MEDIA_AUTO_COMPRESS=0` 关闭自动处理）。
+- **首轮项目摘要**：会话首轮附带限长 4 KiB 的两层目录树与 Git 状态（`CLAUDE_VPS_WORKSPACE_SNAPSHOT=0` 关闭）。
+
 ## 1.2.0 · 2026-12-01
 
 - **ACP v1 完整会话管理与双向隔离镜像**：新增 [本地会话镜像](acp/session-mirror.mjs) 与 [远端镜像脚本](remote/acp-session-mirror.mjs)，通过独立 `CLAUDE_CONFIG_DIR` 与按需单次 SSH 增量同步支持 `session/list`、`session/load`（支持历史 `windows-workspace` 工具卡片重放）、`session/fork`（分叉首次 `--resume` 自动安全回传 VPS）、`session/set_title` 与 `session/delete`；保持严格工作区身份校验与 `O_NOFOLLOW` 边界，不暴露其他 Windows 项目或 VPS 本机历史。
