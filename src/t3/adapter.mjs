@@ -136,10 +136,16 @@ function usageEvents(response, sessionId) {
   return events;
 }
 
+// The native tool name and input a local hook expects for a workspace tool call.
+export function nativeToolCall(name, input) {
+  const kind = workspaceKind(name);
+  return kind ? { name: toolNames.get(kind), input: presentInput(kind, input) } : { name, input };
+}
+
 export function createT3Adapter({
   mcpRouter, mediaPathMap = new Map(), snapshot = {}, sendToRelay, writeToHost,
   onInterrupt = () => {}, getUsageTimeoutMs = 2000, usageIntervalMs = 10000,
-  baseExternalServers = {}, baseSdkServers = {}, probeOnly = false, initialSessionId,
+  baseExternalServers = {}, baseSdkServers = {}, probeOnly = false, initialSessionId, hookBridge,
 }) {
   const approvals = new Map();
   const toolUses = new Map();
@@ -315,6 +321,15 @@ export function createT3Adapter({
       });
   }
 
+  // Hooks may take seconds, so they answer outside the ordered output queue.
+  function relayHook(message) {
+    const { callback_id, input } = message.request;
+    return hookBridge.run(callback_id, input).catch(error => ({ systemMessage: `Local hook error: ${error.message}` }))
+      .then(response => {
+        if (!closed) toRelay({ type: 'control_response', response: { subtype: 'success', request_id: message.request_id, response } });
+      });
+  }
+
   function handleRelayFrame(frame) {
     if (frame?.type === 'exit' || frame?.type === 'close') return close();
     if (frame?.type !== 'claude_out' || typeof frame.line !== 'string') return queue;
@@ -328,6 +343,8 @@ export function createT3Adapter({
       if (requestId === usage?.id) usage.settle(message.response.subtype === 'success' ? message.response.response : undefined);
       return Promise.resolve();
     }
+    if (message.type === 'control_request' && message.request?.subtype === 'hook_callback'
+        && hookBridge?.owns(message.request.callback_id)) return relayHook(message).catch(() => close());
     const currentTurn = turn;
     const ending = message.type === 'result' && !taskNotification(message);
     if (ending && currentTurn) currentTurn.ending = true;
@@ -394,6 +411,11 @@ export function createT3Adapter({
       if (message.type === 'user' && Array.isArray(message.message?.content)) return toolResults(message, line);
       return toHost(line);
     });
+  }
+
+  function withHooks(message) {
+    if (!hookBridge || probeOnly || message.request?.subtype !== 'initialize') return message;
+    return { ...message, request: { ...message.request, hooks: hookBridge.register(message.request.hooks ?? undefined) } };
   }
 
   function hostMcp(message, key) {
@@ -480,7 +502,11 @@ export function createT3Adapter({
         return;
       }
       if (message.request?.subtype === 'mcp_set_servers') return hostMcp(message, 'servers');
-      if (message.request?.subtype === 'initialize' && Object.hasOwn(message.request, 'mcpServers')) return hostMcp(message, 'mcpServers');
+      if (message.request?.subtype === 'initialize') {
+        const initialize = withHooks(message);
+        if (Object.hasOwn(message.request, 'mcpServers')) return hostMcp(initialize, 'mcpServers');
+        return toRelay(initialize);
+      }
     }
     if (message.type === 'user' && !taskNotification(message)) {
       sessionId = message.session_id ?? sessionId;

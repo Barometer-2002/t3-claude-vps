@@ -4,6 +4,7 @@
 
 ## 2.0（未发布）模型视角整理
 
+- 本机 `command` hooks 恢复执行（`src/core/hooks.mjs`）。
 - 开场信息统一由 `src/core/context.mjs` 生成：Windows 环境、终端行为、本机 MCP、规则与技能清单。
 - `run`/`job` 向模型返回纯文本终端输出；修复表格对象之后脚本退出导致的输出丢失。
 - `read` 单次最多 2000 行或 48 KiB；`search` 支持 `context` 与 `filesOnly`。

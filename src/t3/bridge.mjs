@@ -8,10 +8,11 @@ import { createInterface } from 'node:readline';
 import { PassThrough } from 'node:stream';
 import { finished } from 'node:stream/promises';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { createT3Adapter } from './adapter.mjs';
+import { createT3Adapter, nativeToolCall } from './adapter.mjs';
 import { isReservedWorkspaceServerName, createMcpRouter, loadLocalMcpServers, WORKSPACE_SERVER_NAME } from '../core/mcp.mjs';
 import { loadProjectSnapshot, migratePermissions, resolveProjectIdentity } from '../core/project.mjs';
 import { buildSessionContext } from '../core/context.mjs';
+import { createHookBridge, loadHooks } from '../core/hooks.mjs';
 import { createRunner } from '../core/runner.mjs';
 import { openSshSession, runSshOneShot } from '../core/ssh.mjs';
 import { createWorkspaceTools } from '../core/workspace.mjs';
@@ -342,7 +343,11 @@ async function runSession(options, config, io, sshOptions) {
     writer = createFrameWriter(session.stdin, { onError });
     output = createFrameWriter(stdout, { onError });
     outputDone = finished(stdout, { readable: false, cleanup: true }).catch(onError);
+    const { hooks, notices } = await loadHooks({ homeDir: config.homeDir, cwd: project.cwd });
+    for (const notice of notices) stderr.write(`claude-vps: ${notice}\n`);
+    const hookBridge = createHookBridge({ hooks, cwd: project.cwd, pwshExecutable: config.pwshExecutable, toNative: nativeToolCall });
     adapter = createT3Adapter({
+      hookBridge,
       mcpRouter: router, mediaPathMap: workspace.getMediaPathMap, snapshot, probeOnly,
       baseExternalServers: inputs.externalServers, baseSdkServers: inputs.sdkServers,
       initialSessionId: options.resumeSessionId ?? options.sessionId,
@@ -382,6 +387,10 @@ async function runSession(options, config, io, sshOptions) {
       const context = probeOnly ? {} : await buildSessionContext({
         project, snapshot, localServers: Object.keys(inputs.externalServers), hostPrompts: inputs.prompts,
       });
+      if (!probeOnly) {
+        const added = await hookBridge.sessionStart(options.resumeSessionId ? 'resume' : 'startup', options.resumeSessionId ?? options.sessionId);
+        context.appendSystemPrompt = [context.appendSystemPrompt, added].filter(Boolean).join('\n\n');
+      }
       const permissions = Object.fromEntries(Object.entries(inputs.permissions).map(([category, rules]) => [
         category, [...new Set([...snapshot.forwardedSettings.permissions[category], ...rules])],
       ]));
