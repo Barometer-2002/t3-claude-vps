@@ -99,6 +99,7 @@ export async function configureBridge(input, options = {}) {
     const existingId = (await readOptional(machineFile))?.toString().trim();
     const legacyIds = options.legacyMachineIdPath ? [options.legacyMachineIdPath] : [
       path.join(bridgeHome, 'state', 'machine-id'), path.join(bridgeHome, 'shim', 'state', 'machine-id'),
+      path.join(legacyPlugin, 'runtime', 'state', 'machine-id'),
       path.join(legacyPlugin, 'plugin', 'runtime', 'state', 'machine-id'),
     ];
     let legacyId;
