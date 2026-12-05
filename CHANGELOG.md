@@ -2,6 +2,12 @@
 
 本 fork 的发行记录从 1.0.0 开始。文末保留上游基线及此前的发布历史。当前安装与兼容范围以 [安装指南](docs/SETUP.md) 和 [Fork 说明](docs/FORK_CHANGES.md) 为准。
 
+## 2.0（未发布）模型视角整理
+
+- 开场信息统一由 `src/core/context.mjs` 生成：Windows 环境、终端行为、本机 MCP、规则与技能清单。
+- `run`/`job` 向模型返回纯文本终端输出；修复表格对象之后脚本退出导致的输出丢失。
+- `read` 单次最多 2000 行或 48 KiB；`search` 支持 `context` 与 `filesOnly`。
+
 ## 1.2.1 · 2026-12-02
 
 升级需要同时更新 Windows 端和 VPS 端。

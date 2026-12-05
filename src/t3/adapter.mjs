@@ -27,7 +27,7 @@ function presentInput(kind, input = {}) {
     case 'edit': return defined({ file_path: path, old_string: input.oldText, new_string: input.newText, replace_all: Boolean(input.replaceAll) });
     case 'write': return defined({ file_path: path, content: input.content });
     case 'list': return defined({ pattern: input.pattern ?? '*', path });
-    case 'search': return defined({ pattern: input.pattern, path, glob: input.glob, output_mode: 'content', head_limit: limit, offset });
+    case 'search': return defined({ pattern: input.pattern, path, glob: input.glob, output_mode: input.filesOnly ? 'files_with_matches' : 'content', '-C': input.context, head_limit: limit, offset });
     case 'run': return defined({
       command: input.script ?? (input.executable === undefined ? undefined
         : [input.executable, ...(input.args ?? [])].map(arg => /\s/.test(arg) ? JSON.stringify(arg) : arg).join(' ')),

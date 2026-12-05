@@ -217,14 +217,5 @@ export async function loadProjectSnapshot(cwd, { homeDir = os.homedir() } = {}) 
 
   const migrated = migratePermissions(rawPermissions);
   notices.push(...migrated.notices);
-  const index = [
-    ['Skills', skills], ['Commands', commands], ['Agents', agents],
-  ].filter(([, values]) => values.length).map(([label, values]) =>
-    `${label}: ${values.map(item => `${item.name}${item.description ? ` — ${item.description}` : ''} (${item.path})`).join('; ')}`,
-  ).join('\n');
-  const systemPromptAdditions = [
-    ...rules.map(rule => `# ${rule.path}${rule.attributes.paths ? ` (paths: ${[].concat(rule.attributes.paths).join(', ')})` : ''}\n${rule.body}`),
-    index,
-  ].filter(Boolean).join('\n\n');
-  return { rules, skills, commands, agents, notices, systemPromptAdditions, forwardedSettings: { permissions: migrated.permissions } };
+  return { rules, skills, commands, agents, notices, forwardedSettings: { permissions: migrated.permissions } };
 }

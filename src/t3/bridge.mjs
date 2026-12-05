@@ -11,6 +11,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createT3Adapter } from './adapter.mjs';
 import { isReservedWorkspaceServerName, createMcpRouter, loadLocalMcpServers, WORKSPACE_SERVER_NAME } from '../core/mcp.mjs';
 import { loadProjectSnapshot, migratePermissions, resolveProjectIdentity } from '../core/project.mjs';
+import { buildSessionContext } from '../core/context.mjs';
 import { createRunner } from '../core/runner.mjs';
 import { openSshSession, runSshOneShot } from '../core/ssh.mjs';
 import { createWorkspaceTools } from '../core/workspace.mjs';
@@ -378,6 +379,9 @@ async function runSession(options, config, io, sshOptions) {
     void session.closed.then(result => stop('SSH closed', result.code ?? 1));
     if (!stopReason) {
       versionCache = cacheVersion(config, ready.handshake.cliVersion).catch(() => {});
+      const context = probeOnly ? {} : await buildSessionContext({
+        project, snapshot, localServers: Object.keys(inputs.externalServers), hostPrompts: inputs.prompts,
+      });
       const permissions = Object.fromEntries(Object.entries(inputs.permissions).map(([category, rules]) => [
         category, [...new Set([...snapshot.forwardedSettings.permissions[category], ...rules])],
       ]));
@@ -389,11 +393,7 @@ async function runSession(options, config, io, sshOptions) {
           ...router.listOwnedServerNames().filter(name => name !== WORKSPACE_SERVER_NAME), ...Object.keys(inputs.sdkServers),
         ])],
         permissions,
-        bridgePrompt: probeOnly ? undefined : [
-          `The working files are on Windows at ${project.cwd}. Use windows-workspace tools for Windows files and commands.`,
-          'For images and PDFs, stage them with windows-workspace media before using Read on the returned VPS path.',
-        ].join('\n'),
-        appendSystemPrompt: [...inputs.prompts, snapshot.systemPromptAdditions].filter(Boolean).join('\n\n'),
+        ...context,
       });
       startInput();
       await stopping;

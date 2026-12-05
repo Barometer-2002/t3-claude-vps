@@ -15,7 +15,7 @@ const jobIdSchema = { type: 'string', minLength: 1 };
 
 export const RUNNER_TOOL_DEFS = [
   {
-    name: 'run', description: 'Run PowerShell or a Windows executable. Returns output when finished or a jobId if still running.',
+    name: 'run', description: 'Run a PowerShell script or a Windows executable in the project directory. Shell state (cd, variables) does not persist between calls. Returns output when finished, or a jobId if still running after waitMs.',
     inputSchema: {
       type: 'object', additionalProperties: false,
       oneOf: [
@@ -104,17 +104,23 @@ async function findOnPath(name, cwd) {
   return null;
 }
 
+// The only way this module starts PowerShell: UTF-8 plain text, no progress noise, native exit code preserved.
+function powershellArgs(body) {
+  const script = [
+    "$ProgressPreference='SilentlyContinue'; try { [Console]::OutputEncoding=[Text.UTF8Encoding]::new($false) } catch {}; if ($PSStyle) { $PSStyle.OutputRendering='PlainText' }",
+    body,
+    'if ($null -ne $LASTEXITCODE) { exit $LASTEXITCODE }',
+  ].join('\n');
+  return ['-NoLogo', '-NoProfile', '-NonInteractive', '-OutputFormat', 'Text', '-EncodedCommand', Buffer.from(script, 'utf16le').toString('base64')];
+}
+
 async function resolveExecutable(executable, argv, cwd, configuredShell) {
   const resolved = await findOnPath(executable, cwd);
   if (!resolved) throw fail(ErrorCode.NOT_FOUND, `Executable not found: ${executable}`);
   if (windows && /\.(?:cmd|bat)$/i.test(resolved)) {
     const shell = await resolveShell(configuredShell, cwd);
     const quote = value => `'${value.replaceAll("'", "''")}'`;
-    const ps = `$ProgressPreference='SilentlyContinue'; try { [Console]::OutputEncoding=[Text.UTF8Encoding]::new($false) } catch {}; & ${quote(resolved)} ${argv.map(quote).join(' ')}; if ($null -ne $LASTEXITCODE) { exit $LASTEXITCODE }`;
-    return {
-      executable: shell,
-      argv: ['-NoLogo', '-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(ps, 'utf16le').toString('base64')],
-    };
+    return { executable: shell, argv: powershellArgs(`& ${quote(resolved)} ${argv.map(quote).join(' ')}`) };
   }
   return { executable: resolved, argv };
 }
@@ -131,12 +137,8 @@ function buildCommand(args) {
     if (!validString(args.script) || !args.script.trim() || Object.hasOwn(args, 'executable') || Object.hasOwn(args, 'args')) {
       throw fail(ErrorCode.INVALID_ARGUMENT, 'Provide either script or executable with optional args');
     }
-    const script = `$ProgressPreference='SilentlyContinue'; try { [Console]::OutputEncoding=[Text.UTF8Encoding]::new($false) } catch {};\n${args.script}\nif ($null -ne $LASTEXITCODE) { exit $LASTEXITCODE }`;
-    return {
-      isScript: true,
-      argv: ['-NoLogo', '-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(script, 'utf16le').toString('base64')],
-      preview: args.script,
-    };
+    // Out-Default flushes pending table output before the trailing exit can discard it.
+    return { isScript: true, argv: powershellArgs(`. {\n${args.script}\n} | Out-Default`), preview: args.script };
   }
   const argv = args.args === undefined ? [] : args.args;
   if (!validString(args.executable) || !args.executable.trim() || !Array.isArray(argv) || !argv.every(validString)) {
@@ -210,6 +212,20 @@ async function waitFor(done, ms) {
   let timer;
   try { await Promise.race([done, new Promise(resolve => { timer = setTimeout(resolve, ms); })]); }
   finally { clearTimeout(timer); }
+}
+
+// The model reads plain terminal text; hosts get the structured fields through uiEvent.
+function modelText(result) {
+  const clean = text => text.replaceAll('\r\n', '\n').replace(/^\n+|\s+$/g, '');
+  const isPage = result.output !== undefined;
+  const parts = isPage ? [clean(result.output)]
+    : [clean(result.stdout), result.stderr && `[stderr]\n${clean(result.stderr)}`];
+  const status = [result.status];
+  if (result.exitCode != null) status.push(`exitCode=${result.exitCode}`);
+  if (result.status === 'running' || result.truncated) status.push(`jobId=${result.jobId}`);
+  if (isPage) status.push(`stream=${result.stream}`, `nextOffset=${result.nextOffset}`, `eof=${result.eof}`);
+  parts.push(`[${status.join(', ')}]`, result.hint, result.reason && `reason: ${result.reason}`, result.error && `error: ${result.error}`);
+  return parts.filter(Boolean).join('\n');
 }
 
 export function createRunner({ project, supervisorExe, logDir, pwshExecutable, consoleEncoding = null, maxLogBytes = 10 * 1024 * 1024 }) {
@@ -360,7 +376,7 @@ export function createRunner({ project, supervisorExe, logDir, pwshExecutable, c
       result = await cancelJob(args.jobId);
     } else throw fail(ErrorCode.NOT_FOUND, 'Unknown runner tool');
     return {
-      modelResult: result,
+      modelResult: modelText(result),
       uiEvent: { ...result, toolName, uiKind: toolName === 'run' ? 'bash' : 'job', toolUseId: ctx.toolUseId ?? null, sessionId: ctx.sessionId ?? null },
     };
   }

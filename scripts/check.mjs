@@ -8,7 +8,7 @@ import { promisify } from 'node:util';
 const root = fileURLToPath(new URL('../', import.meta.url));
 const exec = promisify(execFile);
 const required = [
-  'src/shared/wire.mjs', 'src/remote/relay.mjs', 'src/core/ssh.mjs', 'src/core/project.mjs',
+  'src/shared/wire.mjs', 'src/remote/relay.mjs', 'src/core/ssh.mjs', 'src/core/project.mjs', 'src/core/context.mjs',
   'src/core/workspace.mjs', 'src/core/runner.mjs', 'src/core/mcp.mjs', 'src/t3/bridge.mjs',
   'src/t3/adapter.mjs', 'src/cli/manage.mjs', 'src/launcher/launcher.cs',
 ];

@@ -8,6 +8,9 @@ import { ErrorCode } from '../shared/wire.mjs';
 
 const pageBytes = 24 * 1024;
 const mediaBytes = 5 * 1024 * 1024;
+const readBytes = 48 * 1024;
+const readLines = 2000;
+const maxContext = 20;
 const mediaExtensions = new Set(['.png', '.jpg', '.jpeg', '.webp', '.gif', '.pdf']);
 const ignoredDirs = new Set(['.git', 'node_modules']);
 const windows = process.platform === 'win32';
@@ -25,12 +28,12 @@ function tool(name, description, properties, required, readOnlyHint = true) {
 }
 
 export const WORKSPACE_TOOL_DEFS = [
-  tool('read', 'Read numbered UTF-8 lines from a Windows file. Offset counts lines from zero; startLine/endLine are 1-based inclusive.',
+  tool('read', `Read numbered UTF-8 lines from a Windows file (up to ${readLines} lines or ${readBytes / 1024} KiB per call). Offset counts lines from zero; startLine/endLine are 1-based inclusive.`,
     { path: string, ...paging, startLine: integer(1), endLine: integer(1) }, ['path']),
   tool('list', 'List a Windows directory or match files recursively with a glob pattern (e.g. **/*.ts).',
     { path: string, pattern: string, ...paging }, []),
-  tool('search', 'Search UTF-8 text files for literal text or a regular expression (skips .git and node_modules by default).',
-    { pattern: string, path: string, regex: boolean, ignoreCase: boolean, glob: string, ...paging }, ['pattern']),
+  tool('search', 'Search UTF-8 text files for literal text or a regular expression (skips .git and node_modules by default). context adds surrounding lines; filesOnly lists each matching file once.',
+    { pattern: string, path: string, regex: boolean, ignoreCase: boolean, glob: string, context: integer(0), filesOnly: boolean, ...paging }, ['pattern']),
   tool('edit', 'Replace text in a Windows UTF-8 file, preserving BOM and line endings.',
     { path: string, oldText: string, newText: string, replaceAll: boolean }, ['path', 'oldText', 'newText'], false),
   tool('write', 'Create or overwrite a Windows UTF-8 file, creating missing parent directories automatically.',
@@ -98,8 +101,8 @@ function clip(text, limit) {
   return bytes.toString('utf8', 0, end) + suffix;
 }
 
-function output(uiEvent, modelResult) {
-  return { modelResult: clip(modelResult, pageBytes), uiEvent };
+function output(uiEvent, modelResult, limit = pageBytes) {
+  return { modelResult: clip(modelResult, limit), uiEvent };
 }
 
 function globToRegExp(glob) {
@@ -144,11 +147,11 @@ function readPage(baseDir, target, data, args) {
   const offset = args.offset === undefined ? number(args.startLine, 1, 1) - 1 : number(args.offset, 0);
   const end = number(args.endLine, lines.length, 1);
   if (args.endLine !== undefined && end <= offset) throw invalid('endLine must be at or after startLine');
-  const stop = Math.min(end, lines.length, offset + number(args.limit, 200, 1));
+  const stop = Math.min(end, lines.length, offset + number(args.limit, readLines, 1));
   const file = displayPath(baseDir, target);
   const sha256 = hash(data);
   const rows = [];
-  let budget = pageBytes - Buffer.byteLength(file) - 512;
+  let budget = readBytes - Buffer.byteLength(file) - 512;
   for (let i = offset; i < stop; i++) {
     let row = `${i + 1}: ${lines[i]}`;
     if (Buffer.byteLength(row) + 1 > budget) {
@@ -169,6 +172,7 @@ function readPage(baseDir, target, data, args) {
   return output(
     { kind: 'read', path: file, startLine, endLine, totalLines: lines.length, sha256, content: lines.slice(offset, next).join('\n') },
     `${clip(file, 4096)} | lines ${startLine}-${endLine} | totalLines=${lines.length}\n${rows.join('\n')}${continuation}`,
+    readBytes,
   );
 }
 
@@ -385,11 +389,22 @@ async function list(baseDir, args, signal) {
   );
 }
 
+function searchRow(file, lines, index, column, { context, filesOnly }) {
+  const name = clip(file, 4096);
+  if (filesOnly) return name;
+  const start = Math.max(0, column - 120);
+  const match = `${name}:${index + 1}: ${clip((start ? '…' : '') + lines[index].slice(start), 4 * 1024)}`;
+  if (!context) return match;
+  const around = (from, to) => lines.slice(from, to).map((text, i) => `${name}-${from + i + 1}- ${clip(text, 512)}`);
+  return [...around(Math.max(0, index - context), index), match, ...around(index + 1, index + 1 + context), '--'].join('\n');
+}
+
 async function search(baseDir, args, signal) {
   const pattern = textArg(args.pattern, 'pattern');
   if (/[\r\n]/.test(pattern)) throw invalid('Search pattern must fit on one line');
   const offset = number(args.offset, 0);
   const limit = number(args.limit, 100, 1);
+  const context = Math.min(number(args.context, 0), maxContext);
   const target = resolvePath(baseDir, args.path ?? '.');
   const file = displayPath(baseDir, target);
   let regex;
@@ -429,9 +444,7 @@ async function search(baseDir, args, signal) {
       }
       if (column === -1 || seen++ < offset) continue;
       const line = index + 1;
-      const start = Math.max(0, column - 120);
-      const preview = clip((start ? '…' : '') + content.slice(start), 4 * 1024);
-      const row = `${clip(matchedPath, 4096)}:${line}: ${preview}`;
+      const row = searchRow(matchedPath, lines, index, column, { context, filesOnly: args.filesOnly === true });
       bytes += Buffer.byteLength(row) + 1;
       if (matches.length >= limit || (matches.length && bytes > pageBytes)) {
         nextOffset = offset + matches.length;
@@ -439,6 +452,7 @@ async function search(baseDir, args, signal) {
       }
       matches.push({ path: matchedPath, line, lineNumber: line, column: column + 1, content });
       rows.push(row);
+      if (args.filesOnly === true) break;
     }
   }
   return output(
