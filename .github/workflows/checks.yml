@@ -15,9 +15,5 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '24'
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
-      - run: npm --prefix plugin/runtime ci --omit=optional --ignore-scripts --no-audit --no-fund
-      - run: python scripts/check.py
-      - run: python scripts/check-public.py
+      - run: node scripts/check.mjs
+      - run: node scripts/check-public.mjs

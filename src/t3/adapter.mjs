@@ -1,0 +1,511 @@
+import { randomUUID } from 'node:crypto';
+import { readFile } from 'node:fs/promises';
+import { isReservedWorkspaceServerName, WORKSPACE_SERVER_NAME } from '../core/mcp.mjs';
+import { MAX_FRAME_BYTES } from '../shared/wire.mjs';
+
+const usagePrefix = 'cvps-usage-';
+const usageWindows = new Set(['five_hour', 'seven_day']);
+const workspacePrefix = 'mcp__windows-workspace__';
+const toolNames = new Map(Object.entries({
+  read: 'Read', edit: 'Edit', write: 'Write', list: 'Glob', search: 'Grep',
+  run: 'Bash', job: 'Bash', job_control: 'Bash', skill: 'Skill', media: 'Read',
+}));
+const builtInCommands = new Set([
+  'add-dir', 'agents', 'btw', 'bug', 'chrome', 'clear', 'color', 'compact', 'config',
+  'context', 'copy', 'cost', 'debug', 'desktop', 'diff', 'doctor', 'effort', 'exit',
+  'export', 'fast', 'feedback', 'fork', 'help', 'hooks', 'ide', 'init', 'insights',
+  'install-github-app', 'install-slack-app', 'keybindings', 'login', 'logout', 'loop',
+  'mcp', 'memory', 'model', 'output-style', 'permissions', 'plan', 'plugin', 'plugins',
+  'pr-comments', 'privacy-settings', 'quit', 'release-notes', 'reload-plugins',
+  'remote-control', 'rename', 'reset', 'resume', 'review', 'rewind', 'sandbox', 'security-review',
+  'skills', 'stats', 'status', 'statusline', 'stickers', 'tasks', 'teleport',
+  'terminal-setup', 'theme', 'todos', 'ultrareview', 'upgrade', 'usage', 'vim', 'voice',
+]);
+const persistent = new Set(['projectSettings', 'localSettings', 'userSettings']);
+const record = value => value !== null && typeof value === 'object' && !Array.isArray(value);
+const defined = object => Object.fromEntries(Object.entries(object).filter(([, value]) => value !== undefined));
+const taskNotification = frame => frame.origin?.kind === 'task-notification';
+
+function presentInput(kind, input = {}) {
+  const { path, offset, limit, startLine, endLine } = input;
+  switch (kind) {
+    case 'read': return defined({
+      file_path: path, offset: startLine ?? (offset === undefined ? undefined : offset + 1),
+      limit: limit ?? (endLine === undefined ? undefined : endLine - (startLine ?? 1) + 1),
+    });
+    case 'media': return defined({ file_path: path });
+    case 'edit': return defined({ file_path: path, old_string: input.oldText, new_string: input.newText, replace_all: false });
+    case 'write': return defined({ file_path: path, content: input.content });
+    case 'list': return defined({ pattern: '*', path });
+    case 'search': return defined({ pattern: input.pattern, path, output_mode: 'content', head_limit: limit, offset });
+    case 'run': return defined({
+      command: input.script ?? (input.executable === undefined ? undefined
+        : [input.executable, ...(input.args ?? [])].map(arg => /\s/.test(arg) ? JSON.stringify(arg) : arg).join(' ')),
+    });
+    case 'job': return { command: `job ${input.operation ?? 'status'} ${input.jobId ?? ''}`.trimEnd() };
+    case 'job_control': return { command: `job cancel ${input.jobId ?? ''}`.trimEnd() };
+    case 'skill': return defined({ skill: input.id?.split(':').slice(1).join(':') || input.id, args: path });
+    default: return input;
+  }
+}
+
+function workspaceKind(name) {
+  if (typeof name !== 'string' || !name.startsWith(workspacePrefix)) return;
+  const kind = name.slice(workspacePrefix.length);
+  if (toolNames.has(kind)) return kind;
+}
+
+function sessionPermissions(updates) {
+  if (!Array.isArray(updates)) return updates;
+  return updates.map(update => update?.type !== 'setMode' && persistent.has(update?.destination)
+    ? { ...update, destination: 'session' } : update);
+}
+
+// Decode the workspace's unified diff into the native Edit/Write hunk schema.
+function structuredPatch(diff = '') {
+  const hunks = [];
+  let hunk;
+  for (const line of diff.split('\n')) {
+    if (line.startsWith('@@ ')) {
+      const [, oldRange, newRange] = line.split(' ');
+      const [oldStart, oldLines = 1] = oldRange.slice(1).split(',').map(Number);
+      const [newStart, newLines = 1] = newRange.slice(1).split(',').map(Number);
+      hunk = { oldStart, oldLines, newStart, newLines, lines: [] };
+      hunks.push(hunk);
+    } else if (hunk && line && ' +-\\'.includes(line[0])) {
+      hunk.lines.push(line);
+    }
+  }
+  return hunks;
+}
+
+function presentation(tool, event) {
+  const { kind, input } = tool;
+  const filePath = event.path ?? input.path;
+  switch (kind) {
+    case 'read': {
+      const { content, startLine, endLine, totalLines } = event;
+      const lines = startLine ? content.split('\n') : [];
+      return {
+        text: lines.map((line, i) => `${startLine + i}\t${line}`).join('\n'),
+        result: { type: 'text', file: { filePath, content, numLines: startLine ? endLine - startLine + 1 : 0, startLine, totalLines } },
+      };
+    }
+    case 'edit':
+    case 'write': {
+      const patch = event.structuredPatch ?? structuredPatch(event.unifiedDiff);
+      const create = event.changeKind === 'add';
+      const text = create ? `File created successfully at: ${filePath}` : patch.length
+        ? `The file ${filePath} has been updated successfully.` : `The file ${filePath} was unchanged.`;
+      const fields = kind === 'edit'
+        ? { oldString: input.oldText, newString: input.newText, replaceAll: false, userModified: false }
+        : { type: create ? 'create' : 'update', content: input.content };
+      return { text, result: { ...fields, filePath, structuredPatch: patch } };
+    }
+    case 'list': {
+      const filenames = event.entries.map(entry => entry.path);
+      return {
+        text: event.entries.map(entry => entry.name + (entry.type === 'directory' ? '/' : '')).join('\n') || '(empty directory)',
+        result: { filenames, numFiles: filenames.length, durationMs: 0, truncated: event.nextOffset != null },
+      };
+    }
+    case 'search': {
+      const filenames = [...new Set(event.matches.map(match => match.path))];
+      const content = event.matches.map(match => `${match.path}:${match.line}: ${match.content}`).join('\n') || 'No matches found.';
+      return { text: content, result: { mode: 'content', filenames, numFiles: filenames.length, content, numLines: event.matches.length } };
+    }
+    case 'run':
+    case 'job':
+    case 'job_control': {
+      const stdout = event.stdout ?? (event.stream === 'stdout' ? event.output : '');
+      const stderr = event.stderr ?? (event.stream === 'stderr' ? event.output : '');
+      const text = [stdout, stderr && `[stderr]\n${stderr}`, event.truncated && '[output truncated]',
+        event.status && `[${event.status}${event.exitCode != null ? `, exitCode=${event.exitCode}` : ''}]`]
+        .filter(Boolean).join('\n\n');
+      return { text, result: { stdout, stderr, interrupted: event.status === 'killed', isImage: false } };
+    }
+    case 'skill': return { text: event.content };
+    case 'media': return { text: `Staged ${filePath}`, result: { file_path: filePath } };
+    default: return {};
+  }
+}
+
+function usageEvents(response, sessionId) {
+  if (!response?.rate_limits_available) return [];
+  const events = [];
+  for (const rateLimitType of usageWindows) {
+    const window = response.rate_limits?.[rateLimitType];
+    if (!Number.isFinite(window?.utilization)) continue;
+    const reset = Date.parse(window.resets_at);
+    events.push({
+      type: 'rate_limit_event', uuid: randomUUID(), session_id: sessionId,
+      rate_limit_info: {
+        rateLimitType, utilization: Math.max(0, window.utilization) / 100,
+        ...(Number.isFinite(reset) && { resetsAt: Math.floor(reset / 1000) }),
+      },
+    });
+  }
+  return events;
+}
+
+export function createT3Adapter({
+  mcpRouter, mediaPathMap = new Map(), snapshot = {}, sendToRelay, writeToHost,
+  onInterrupt = () => {}, getUsageTimeoutMs = 2000, usageIntervalMs = 10000,
+  baseExternalServers = {}, baseSdkServers = {}, probeOnly = false, initialSessionId,
+}) {
+  const approvals = new Map();
+  const toolUses = new Map();
+  const streams = new Map();
+  const reservedCommands = new Set(builtInCommands);
+  const commands = new Map([...snapshot.commands ?? [], ...snapshot.skills ?? []].map(entry => [entry.name, entry]));
+  let externalServers = new Map(Object.entries(baseExternalServers));
+  let queue = Promise.resolve();
+  let turn;
+  let usage;
+  let closed = false;
+  let sessionId = initialSessionId;
+
+  const toRelay = message => sendToRelay({ type: 'claude_in', line: typeof message === 'string' ? message : JSON.stringify(message) });
+  const toHost = message => writeToHost(typeof message === 'string' ? message : JSON.stringify(message));
+  const enqueue = work => {
+    const next = queue.then(work);
+    queue = next.catch(() => {});
+    return next;
+  };
+
+  function mapPath(value, reverse = false) {
+    if (typeof value !== 'string') return value;
+    const map = typeof mediaPathMap === 'function' ? mediaPathMap() : mediaPathMap;
+    if (!reverse && map.has(value)) return map.get(value);
+    const normalize = file => file.replaceAll('\\', '/');
+    const requested = normalize(value);
+    const relative = file => {
+      const normalized = normalize(file);
+      const index = normalized.lastIndexOf('/.bridge-media/');
+      return index < 0 ? normalized : normalized.slice(index + 1);
+    };
+    for (const [remote, local] of map) {
+      if (reverse && normalize(local).toLowerCase() === requested.toLowerCase()) return remote;
+      if (!reverse && !requested.startsWith('/') && relative(remote) === requested.replace(/^\.\//, '')) return local;
+    }
+    return value;
+  }
+
+  function mapFiles(input, reverse = false) {
+    if (!record(input) || typeof input.file_path !== 'string') return input;
+    const mapped = mapPath(input.file_path, reverse);
+    return mapped === input.file_path ? input : { ...input, file_path: mapped };
+  }
+
+  function mapReadResult(result) {
+    if (!record(result)) return result;
+    const mapFile = file => {
+      const mapped = mapFiles(file);
+      if (typeof mapped.filePath !== 'string') return mapped;
+      const filePath = mapPath(mapped.filePath);
+      return filePath === mapped.filePath ? mapped : { ...mapped, filePath };
+    };
+    const mapped = mapFile(result);
+    if (!record(result.file)) return mapped;
+    const file = mapFile(result.file);
+    return file === result.file ? mapped : { ...mapped, file };
+  }
+
+  function displayTool(name, input, id) {
+    const kind = workspaceKind(name);
+    if (!kind && name !== 'Read') return;
+    const original = record(input) ? input : {};
+    const displayName = toolNames.get(kind) ?? name;
+    const native = presentInput(kind, original);
+    const displayInput = displayName === 'Read' ? mapFiles(native) : native;
+    if (typeof id === 'string') toolUses.set(id, { kind, input: original });
+    return { name: displayName, input: displayInput };
+  }
+
+  function streamOutput(frame, line) {
+    const { event, parent_tool_use_id: parent = null } = frame;
+    if (!event) return toHost(line);
+    if (event.type === 'message_start' || event.type === 'message_stop') {
+      streams.delete(parent);
+      return toHost(line);
+    }
+    const { index } = event;
+    if (event.type === 'content_block_start' && event.content_block?.type === 'tool_use') {
+      const block = event.content_block;
+      const display = displayTool(block.name, block.input, block.id);
+      if (!display) return toHost(line);
+      const slots = streams.get(parent) ?? new Map();
+      slots.set(index, { block, json: '', bytes: 0 });
+      streams.set(parent, slots);
+      return toHost({ ...frame, event: { ...event, content_block: { ...block, ...display } } });
+    }
+    const slots = streams.get(parent);
+    const slot = slots?.get(index);
+    if (!slot) return toHost(line);
+    if (event.type === 'content_block_delta' && event.delta?.type === 'input_json_delta') {
+      // Emit one complete native input delta so the host never sees partial MCP arguments.
+      if (typeof event.delta.partial_json !== 'string') return;
+      slot.bytes += Buffer.byteLength(event.delta.partial_json);
+      if (slot.bytes <= MAX_FRAME_BYTES) slot.json += event.delta.partial_json;
+      return;
+    }
+    if (event.type !== 'content_block_stop') return toHost(line);
+    slots.delete(index);
+    if (!slots.size) streams.delete(parent);
+    if (slot.json) {
+      let input;
+      try { input = JSON.parse(slot.json); } catch { /* The final assistant block also carries the input. */ }
+      if (record(input) && slot.bytes <= MAX_FRAME_BYTES) {
+        const display = displayTool(slot.block.name, input, slot.block.id);
+        toHost({ ...frame, event: { type: 'content_block_delta', index,
+          delta: { type: 'input_json_delta', partial_json: JSON.stringify(display.input) } } });
+      }
+    }
+    return toHost(line);
+  }
+
+  function toolResults(frame, line) {
+    const { content } = frame.message;
+    const resultBlocks = content.filter(block => block?.type === 'tool_result');
+    if (!resultBlocks.some(block => toolUses.has(block.tool_use_id))) return toHost(line);
+    const { tool_use_result: originalResult, ...rest } = frame;
+    let index = 0;
+    let untouched = [];
+    const emit = (blocks, result) => {
+      const uuid = index++ && frame.uuid ? randomUUID() : rest.uuid;
+      toHost({ ...rest, ...(uuid !== undefined && { uuid }), message: { ...frame.message, content: blocks },
+        ...(result !== undefined && { tool_use_result: result }) });
+    };
+    for (const block of content) {
+      const tool = block?.type === 'tool_result' && toolUses.get(block.tool_use_id);
+      if (!tool) {
+        untouched.push(block);
+        continue;
+      }
+      if (untouched.length) { emit(untouched); untouched = []; }
+      toolUses.delete(block.tool_use_id);
+      if (!tool.kind) {
+        const result = resultBlocks.length === 1 ? mapReadResult(originalResult) : undefined;
+        const content = record(block.content) ? mapReadResult(block.content) : block.content;
+        emit([{ ...block, content }], result);
+        continue;
+      }
+      const event = mcpRouter.consumeUiEvent(block.tool_use_id);
+      const { text, result } = event && !block.is_error ? presentation(tool, event) : {};
+      emit([text === undefined ? block : { ...block, content: text }], result);
+    }
+    if (untouched.length) emit(untouched);
+  }
+
+  function fetchUsage() {
+    if (closed || usage) return Promise.resolve();
+    return new Promise(resolve => {
+      const id = usagePrefix + randomUUID();
+      const timer = setTimeout(() => settle(), getUsageTimeoutMs);
+      function settle(response) {
+        clearTimeout(timer);
+        if (usage?.id === id) usage = undefined;
+        resolve(response);
+      }
+      usage = { id, settle };
+      try {
+        if (toRelay({ type: 'control_request', request_id: id, request: { subtype: 'get_usage', skip_behaviors: true } }) === false) settle();
+      } catch { settle(); }
+    });
+  }
+
+  function relayMcp(frame) {
+    const { server_name, message } = frame.request;
+    const ctx = { sessionId: frame.session_id ?? sessionId };
+    // Discovery may be part of Claude's initialize handshake. Never await the MCP reply here.
+    return Promise.resolve().then(() => mcpRouter.handleMcpMessage(server_name, message, ctx))
+      .then(mcp_response => ({ subtype: 'success', response: { mcp_response } }),
+        () => ({ subtype: 'error', error: 'Bridge MCP request failed' }))
+      .then(response => {
+        if (!closed) return toRelay({ type: 'control_response', response: { ...response, request_id: frame.request_id } });
+      });
+  }
+
+  function handleRelayFrame(frame) {
+    if (frame?.type === 'exit' || frame?.type === 'close') return close();
+    if (frame?.type !== 'claude_out' || typeof frame.line !== 'string') return queue;
+    const { line } = frame;
+    let message;
+    try { message = JSON.parse(line); } catch { return enqueue(() => toHost(line)); }
+    if (!record(message)) return enqueue(() => toHost(line));
+    const requestId = message.response?.request_id;
+    // The result handler waits for this reply, so it must bypass the ordered queue.
+    if (message.type === 'control_response' && typeof requestId === 'string' && requestId.startsWith(usagePrefix)) {
+      if (requestId === usage?.id) usage.settle(message.response.subtype === 'success' ? message.response.response : undefined);
+      return Promise.resolve();
+    }
+    const currentTurn = turn;
+    const ending = message.type === 'result' && !taskNotification(message);
+    if (ending && currentTurn) currentTurn.ending = true;
+    return enqueue(async () => {
+      sessionId = message.session_id ?? sessionId;
+      if (ending) {
+        if (currentTurn && !currentTurn.aborted && !closed && !usage && currentTurn.windows.size < usageWindows.size
+            && performance.now() - currentTurn.started >= usageIntervalMs) {
+          const response = await fetchUsage();
+          if (!currentTurn.aborted && !closed) {
+            for (const event of usageEvents(response, sessionId)) toHost(event);
+          }
+        }
+        mcpRouter.clearTurn();
+        toolUses.clear();
+        approvals.clear();
+        streams.clear();
+        if (turn === currentTurn) turn = undefined;
+        return toHost(line);
+      }
+      if (message.type === 'rate_limit_event') {
+        const window = message.rate_limit_info?.rateLimitType;
+        if (usageWindows.has(window)) currentTurn?.windows.add(window);
+      }
+      if (message.type === 'system' && message.subtype === 'init') {
+        for (const name of Array.isArray(message.slash_commands) ? message.slash_commands : []) {
+          if (typeof name === 'string') reservedCommands.add(name.replace(/^\//, '').toLowerCase());
+        }
+      }
+      if (message.type === 'control_request' && message.request?.subtype === 'mcp_message'
+          && mcpRouter.isOwnedServer(message.request.server_name)) {
+        if (!closed) void relayMcp(message).catch(() => { close(); });
+        return;
+      }
+      if (message.type === 'control_request' && message.request?.subtype === 'can_use_tool') {
+        const request = message.request;
+        approvals.set(message.request_id, request);
+        const display = displayTool(request.tool_name, request.input, request.tool_use_id);
+        if (!display) return toHost(line);
+        return toHost({ ...message, request: {
+          ...request, tool_name: display.name, input: display.input,
+          ...(workspaceKind(request.tool_name) && Object.hasOwn(request, 'permission_suggestions')
+            && { permission_suggestions: sessionPermissions(request.permission_suggestions) }),
+        } });
+      }
+      if (message.type === 'control_cancel_request') approvals.delete(message.request_id);
+      if (message.type === 'assistant' && Array.isArray(message.message?.content)) {
+        let changed = false;
+        const content = message.message.content.map(block => {
+          if (block?.type !== 'tool_use') return block;
+          const display = displayTool(block.name, block.input, block.id);
+          if (!display) return block;
+          changed = true;
+          return { ...block, ...display };
+        });
+        if (changed) return toHost({ ...message, message: { ...message.message, content } });
+      }
+      if (message.type === 'stream_event') return streamOutput(message, line);
+      if (message.type === 'user' && Array.isArray(message.message?.content)) return toolResults(message, line);
+      return toHost(line);
+    });
+  }
+
+  function hostMcp(message, key) {
+    const request = message.request;
+    const servers = request[key] ?? {};
+    if (!record(servers) || Object.keys(servers).some(isReservedWorkspaceServerName)) {
+      return enqueue(() => toHost({ type: 'control_response', response: {
+        subtype: 'error', request_id: message.request_id, error: 'Invalid MCP servers or reserved windows-workspace server name',
+      } }));
+    }
+    const next = new Map(Object.entries(baseExternalServers));
+    const sdk = new Map(Object.entries(baseSdkServers));
+    for (const [name, definition] of Object.entries(servers)) {
+      if (definition?.type === 'sdk') {
+        if (externalServers.has(name)) next.set(name, externalServers.get(name));
+        else sdk.set(name, { type: 'sdk', name: definition.name ?? name });
+      } else next.set(name, definition);
+    }
+    if (next.size || externalServers.size) {
+      const cleanup = mcpRouter.updateServers(probeOnly ? {} : next);
+      // The router installs definitions synchronously and closes superseded clients in the background.
+      void Promise.resolve(cleanup).catch(() => {});
+    }
+    const owned = probeOnly ? [] : [...new Set([WORKSPACE_SERVER_NAME, ...mcpRouter.listOwnedServerNames()])];
+    externalServers = new Map(owned.filter(name => next.has(name)).map(name => [name, next.get(name)]));
+    const stubs = Object.fromEntries([...sdk, ...owned.map(name => [name, { type: 'sdk', name }])]);
+    return toRelay({ ...message, request: { ...request, [key]: stubs } });
+  }
+
+  function approval(message, line) {
+    const { response } = message;
+    const original = approvals.get(response?.request_id);
+    approvals.delete(response?.request_id);
+    const answer = response?.response;
+    if (!original || response.subtype !== 'success' || !record(answer)) return toRelay(line);
+    if (workspaceKind(original.tool_name)) {
+      return toRelay({ ...message, response: { ...response, response: {
+        ...answer,
+        ...((answer.behavior === 'allow' || Object.hasOwn(answer, 'updatedInput')) && { updatedInput: original.input }),
+        ...(Object.hasOwn(answer, 'updatedPermissions') && { updatedPermissions: sessionPermissions(answer.updatedPermissions) }),
+      } } });
+    }
+    if (original.tool_name === 'Read') {
+      const originalPath = original.input?.file_path;
+      const displayPath = mapPath(originalPath);
+      const updatedInput = displayPath !== originalPath && answer.updatedInput?.file_path === displayPath
+        ? { ...answer.updatedInput, file_path: originalPath } : mapFiles(answer.updatedInput, true);
+      if (updatedInput !== answer.updatedInput) return toRelay({ ...message, response: { ...response, response: { ...answer, updatedInput } } });
+    }
+    return toRelay(line);
+  }
+
+  async function expandCommand(message, line) {
+    const { content } = message.message ?? {};
+    const first = Array.isArray(content) ? content[0] : undefined;
+    const text = typeof content === 'string' ? content : first?.type === 'text' ? first.text : undefined;
+    const match = typeof text === 'string' && /^\s*\/([\w:-]+)(?:\s+([\s\S]*))?$/.exec(text);
+    const command = match && !reservedCommands.has(match[1].toLowerCase()) && commands.get(match[1]);
+    if (!command || command['user-invocable'] === false) return toRelay(line);
+    let body;
+    try {
+      body = command.body ?? (await readFile(command.path, 'utf8')).replace(/^\uFEFF/, '')
+        .replace(/^---[^\S\r\n]*\r?\n(?:[\s\S]*?\n)?---[^\S\r\n]*(?:\r?\n|$)/, '');
+    } catch { return toRelay(line); }
+    const args = match[2] ?? '';
+    const expanded = body.includes('$ARGUMENTS') ? body.replaceAll('$ARGUMENTS', () => args)
+      : [body, args].filter(Boolean).join('\n\n');
+    const updated = typeof content === 'string' ? expanded : [{ ...first, text: expanded }, ...content.slice(1)];
+    return toRelay({ ...message, message: { ...message.message, content: updated } });
+  }
+
+  function handleHostLine(line) {
+    let message;
+    try { message = JSON.parse(line); } catch { return; }
+    if (!record(message) || closed) return;
+    if (message.type === 'control_response') return approval(message, line);
+    if (message.type === 'control_request') {
+      if (message.request?.subtype === 'interrupt') {
+        if (turn) turn.aborted = true;
+        usage?.settle();
+        try {
+          void Promise.resolve(onInterrupt()).catch(() => {});
+        } finally { toRelay(line); }
+        return;
+      }
+      if (message.request?.subtype === 'mcp_set_servers') return hostMcp(message, 'servers');
+      if (message.request?.subtype === 'initialize' && Object.hasOwn(message.request, 'mcpServers')) return hostMcp(message, 'mcpServers');
+    }
+    if (message.type === 'user' && !taskNotification(message)) {
+      sessionId = message.session_id ?? sessionId;
+      if (usage || turn?.ending) {
+        turn.aborted = true;
+        usage?.settle();
+      }
+      if (!turn || turn.ending || turn.aborted) turn = { started: performance.now(), windows: new Set() };
+      return expandCommand(message, line);
+    }
+    return toRelay(line);
+  }
+
+  function close() {
+    closed = true;
+    if (turn) turn.aborted = true;
+    usage?.settle();
+    return queue;
+  }
+
+  return { handleRelayFrame, handleHostLine, close };
+}
