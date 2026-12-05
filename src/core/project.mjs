@@ -26,7 +26,8 @@ function ancestors(dir) {
 }
 
 async function exists(file) {
-  try { await fs.access(file); return true; } catch (error) { if (error.code === 'ENOENT' || error.code === 'ENOTDIR') return false; throw error; }
+  try { await fs.access(file); return true; }
+  catch (error) { if (error.code === 'ENOENT' || error.code === 'ENOTDIR') return false; throw error; }
 }
 
 export async function resolveProjectIdentity(cwd, { stateDir } = {}) {
@@ -57,7 +58,7 @@ export function migratePermissions(rawPermissions = {}) {
       if (!match || !Object.hasOwn(tools, match[1])) { permissions[category].push(rule); continue; }
       const mapped = `mcp__windows-workspace__${tools[match[1]]}`;
       if (match[2] === undefined) permissions[category].push(mapped);
-      else if (category === 'allow') notices.push(`Dropped scoped allow rule ${rule}; it cannot safely be mapped.`);
+      else if (category === 'allow') notices.push(`Dropped scoped allow rule ${rule}; MCP permissions match by tool name.`);
       else {
         permissions.ask.push(mapped);
         notices.push(`Scoped ${category} rule ${rule} requires approval for ${mapped}.`);
@@ -68,34 +69,28 @@ export function migratePermissions(rawPermissions = {}) {
   return { permissions, notices };
 }
 
-// Deliberately small YAML subset: scalars, inline arrays and indented scalar lists.
-function scalar(value) {
-  value = value.trim();
-  if (value.startsWith('"') && value.endsWith('"')) { try { return JSON.parse(value); } catch { throw new Error('Invalid quoted frontmatter scalar'); } }
+function parseScalar(raw) {
+  const value = raw.trim();
+  if (value.startsWith('"') && value.endsWith('"')) {
+    try { return JSON.parse(value); } catch { return value.slice(1, -1); }
+  }
   if (value.startsWith("'") && value.endsWith("'")) return value.slice(1, -1).replace(/''/g, "'");
   if (value === 'true') return true;
   if (value === 'false') return false;
   return value.replace(/\s+#.*$/, '').trim();
 }
-function splitInline(value) {
-  const parts = []; let start = 0; let quote = null;
-  for (let i = 0; i < value.length; i++) {
-    const c = value[i];
-    if (quote === '"' && c === '\\') { i++; continue; }
-    if (quote === "'" && c === "'" && value[i + 1] === "'") { i++; continue; }
-    if (quote && c === quote) quote = null;
-    else if (!quote && (c === '"' || c === "'")) quote = c;
-    else if (!quote && c === ',') { parts.push(scalar(value.slice(start, i))); start = i + 1; }
-  }
-  if (quote) throw new Error('Unclosed frontmatter quote');
-  if (value.slice(start).trim()) parts.push(scalar(value.slice(start)));
-  return parts;
-}
+
+// Permissive frontmatter reader: extracts common top-level fields and never throws on complex YAML.
 function frontmatter(text) {
-  if (!/^---\s*\r?\n/.test(text)) return { attributes: {}, body: text };
-  const lines = text.split(/\r?\n/); const end = lines.findIndex((line, i) => i > 0 && /^---\s*$/.test(line));
-  if (end < 0) throw new Error('Unclosed frontmatter');
-  const attributes = {}; let listKey; let blockKey; let blockStyle;
+  const clean = text.replace(/^\uFEFF/, '');
+  if (!/^---\s*\r?\n/.test(clean)) return { attributes: {}, body: clean };
+  const lines = clean.split(/\r?\n/);
+  const end = lines.findIndex((line, i) => i > 0 && /^---\s*$/.test(line));
+  if (end < 0) return { attributes: {}, body: clean };
+  const attributes = {};
+  let listKey;
+  let blockKey;
+  let blockStyle;
   for (const line of lines.slice(1, end)) {
     if (blockKey && /^\s+/.test(line)) {
       attributes[blockKey] += (attributes[blockKey] ? (blockStyle === '>' ? ' ' : '\n') : '') + line.trim();
@@ -104,100 +99,132 @@ function frontmatter(text) {
     blockKey = undefined;
     if (!line.trim() || /^\s*#/.test(line)) continue;
     const item = /^\s+-\s+(.+)$/.exec(line);
-    if (item && listKey) { attributes[listKey].push(scalar(item[1])); continue; }
-    const match = /^([\w-]+):(?:\s+(.*))?\s*$/.exec(line);
-    if (!match) throw new Error(`Unsupported frontmatter: ${line}`);
-    const value = (match[2] ?? '').trim(); listKey = undefined;
-    if (value === '>' || value === '|') { blockKey = match[1]; blockStyle = value; attributes[blockKey] = ''; }
-    else if (!value) { attributes[match[1]] = []; listKey = match[1]; }
-    else if (value.startsWith('[') && value.endsWith(']')) attributes[match[1]] = splitInline(value.slice(1, -1));
-    else attributes[match[1]] = scalar(value);
+    if (item && listKey) { attributes[listKey].push(parseScalar(item[1])); continue; }
+    const match = /^([A-Za-z0-9_-]+):(?:\s+(.*))?\s*$/.exec(line);
+    if (!match) { listKey = undefined; continue; }
+    const [, key, rest = ''] = match;
+    const value = rest.trim();
+    listKey = undefined;
+    if (value === '>' || value === '|') { blockKey = key; blockStyle = value; attributes[key] = ''; }
+    else if (!value) { attributes[key] = []; listKey = key; }
+    else if (value.startsWith('[') && value.endsWith(']')) {
+      attributes[key] = value.slice(1, -1).split(/,(?=(?:[^"']*["'][^"']*["'])*[^"']*$)/).map(parseScalar).filter(v => v !== '');
+    } else attributes[key] = parseScalar(value);
   }
   return { attributes, body: lines.slice(end + 1).join('\n') };
 }
 
-export async function loadProjectSnapshot(cwd, { homeDir = os.homedir(), stateDir } = {}) {
+export async function loadProjectSnapshot(cwd, { homeDir = os.homedir() } = {}) {
   const realCwd = await directory(cwd);
-  const notices = []; const rules = []; const skills = []; const commands = []; const agents = [];
-  const hooks = []; const rawPermissions = { allow: [], ask: [], deny: [] };
-  const seen = new Set(); let bytes = 0; let count = 0;
-  async function read(file) {
-    const data = await fs.readFile(file);
-    if (data.length > maxFileBytes || (bytes += data.length) > maxTotalBytes || ++count > maxFiles) throw new Error('Project snapshot size or file count limit exceeded');
+  const notices = [];
+  const rules = [];
+  const skills = [];
+  const commands = [];
+  const agents = [];
+  const rawPermissions = { allow: [], ask: [], deny: [] };
+  const seen = new Set();
+  let bytes = 0;
+  let count = 0;
+
+  async function readOptionalText(file) {
+    let data;
+    try { data = await fs.readFile(file); }
+    catch (error) { if (error.code === 'ENOENT' || error.code === 'ENOTDIR') return null; throw error; }
+    if (data.length > maxFileBytes || bytes + data.length > maxTotalBytes || count >= maxFiles) {
+      notices.push(`Skipped ${file} (snapshot budget reached).`);
+      return null;
+    }
+    bytes += data.length;
+    count++;
     return data.toString('utf8');
   }
+
   async function readRule(file, depth = 0, stack = new Set()) {
-    if (depth > 5) throw new Error(`Rule import depth exceeds 5: ${file}`);
+    if (depth > 5) { notices.push(`Skipped rule import deeper than 5: ${file}`); return; }
     if (!await exists(file)) return;
     const real = await fs.realpath(file);
     if (stack.has(real)) { notices.push(`Rule import cycle skipped: ${file}`); return; }
     if (seen.has(real)) return;
     seen.add(real);
-    const parsed = frontmatter(await read(real));
+    const text = await readOptionalText(real);
+    if (text === null) return;
+    const parsed = frontmatter(text);
     rules.push({ path: real, ...parsed });
-    const next = new Set(stack); next.add(real);
-    const imports = /(?:^|\s)@([^\s`]+\.md)(?=$|\s|[),;])/gm;
-    for (const match of parsed.body.matchAll(imports)) {
+    const next = new Set(stack);
+    next.add(real);
+    for (const match of parsed.body.matchAll(/(?:^|\s)@([^\s`]+\.md)(?=$|\s|[),;])/gm)) {
       const imported = match[1].startsWith('~/') ? path.join(homeDir, match[1].slice(2)) : path.resolve(path.dirname(real), match[1]);
       if (!await exists(imported)) { notices.push(`Rule import not found: ${imported}`); continue; }
       await readRule(imported, depth + 1, next);
     }
   }
-  async function files(dir, recursive = false) {
+
+  async function markdownFiles(dir, recursive = false) {
     let entries;
     try { entries = await fs.readdir(dir, { withFileTypes: true }); }
     catch (error) { if (error.code === 'ENOENT' || error.code === 'ENOTDIR') return []; throw error; }
     const result = [];
     for (const entry of entries.sort((a, b) => a.name.localeCompare(b.name))) {
       const file = path.join(dir, entry.name);
-      if (recursive && entry.isDirectory()) result.push(...await files(file, true));
+      if (recursive && entry.isDirectory()) result.push(...await markdownFiles(file, true));
       else if (entry.isFile() && entry.name.endsWith('.md')) result.push(file);
     }
     return result;
   }
+
   async function catalog(file, kind, target) {
-    let attributes = {};
-    try {
-      ({ attributes } = frontmatter(await read(file)));
-    } catch (err) {
-      notices.push(`Skipped invalid ${kind} frontmatter (${file}): ${err.message}`);
-      return;
-    }
-    const name = typeof attributes.name === 'string' && attributes.name || (kind === 'skill' ? path.basename(path.dirname(file)) : path.basename(file, '.md'));
+    const text = await readOptionalText(file);
+    if (text === null) return;
+    const { attributes } = frontmatter(text);
+    const name = typeof attributes.name === 'string' && attributes.name
+      || (kind === 'skill' ? path.basename(path.dirname(file)) : path.basename(file, '.md'));
     target.push({ name, path: file, ...attributes });
-    if (kind === 'agent') {
-      const agentTools = Array.isArray(attributes.tools) ? attributes.tools : String(attributes.tools ?? '').split(',');
-      if (agentTools.some(item => /^(Read|Edit|Bash)$/.test(String(item).trim()))) notices.push(`Agent ${name} declares native workspace tools; VPS tools differ.`);
-    }
   }
-  const roots = [...new Set([path.resolve(homeDir), ...ancestors(realCwd)])];
+
+  const home = path.resolve(homeDir);
+  const dirs = ancestors(realCwd);
+  const roots = [...new Set([home, ...dirs])];
   for (const root of roots) {
     const claude = path.join(root, '.claude');
-    // Home's top-level files are not project instructions unless home is an ancestor.
-    if (root !== path.resolve(homeDir) || ancestors(realCwd).includes(root)) {
+    if (root !== home || dirs.includes(root)) {
       for (const name of ['CLAUDE.md', 'AGENTS.md', 'CLAUDE.local.md']) await readRule(path.join(root, name));
     }
     await readRule(path.join(claude, 'CLAUDE.md'));
-    for (const file of await files(path.join(claude, 'rules'), true)) await readRule(file);
+    for (const file of await markdownFiles(path.join(claude, 'rules'), true)) await readRule(file);
     let skillDirs = [];
     try { skillDirs = await fs.readdir(path.join(claude, 'skills'), { withFileTypes: true }); }
     catch (error) { if (error.code !== 'ENOENT' && error.code !== 'ENOTDIR') throw error; }
-    for (const entry of skillDirs.sort((a, b) => a.name.localeCompare(b.name))) if (entry.isDirectory()) {
-      const file = path.join(claude, 'skills', entry.name, 'SKILL.md');
-      if (await exists(file)) await catalog(file, 'skill', skills);
+    for (const entry of skillDirs.sort((a, b) => a.name.localeCompare(b.name))) {
+      if (entry.isDirectory() || entry.isSymbolicLink()) {
+        const file = path.join(claude, 'skills', entry.name, 'SKILL.md');
+        if (await exists(file)) await catalog(file, 'skill', skills);
+      }
     }
-    for (const file of await files(path.join(claude, 'commands'))) await catalog(file, 'command', commands);
-    for (const file of await files(path.join(claude, 'agents'))) await catalog(file, 'agent', agents);
+    for (const file of await markdownFiles(path.join(claude, 'commands'))) await catalog(file, 'command', commands);
+    for (const file of await markdownFiles(path.join(claude, 'agents'))) await catalog(file, 'agent', agents);
     for (const name of ['settings.json', 'settings.local.json']) {
       const file = path.join(claude, name);
-      if (!await exists(file)) continue;
-      const settings = JSON.parse(await read(file));
-      for (const category of categories) if (Array.isArray(settings.permissions?.[category])) rawPermissions[category].push(...settings.permissions[category]);
-      if (settings.hooks && typeof settings.hooks === 'object') hooks.push({ path: file, hooks: settings.hooks });
+      const text = await readOptionalText(file);
+      if (text === null) continue;
+      let settings;
+      try { settings = JSON.parse(text.replace(/^\uFEFF/, '')); }
+      catch { notices.push(`Skipped invalid JSON settings: ${file}`); continue; }
+      for (const category of categories) {
+        if (Array.isArray(settings?.permissions?.[category])) rawPermissions[category].push(...settings.permissions[category]);
+      }
     }
   }
-  const migrated = migratePermissions(rawPermissions); notices.push(...migrated.notices);
-  const index = [ ['Skills', skills], ['Commands', commands], ['Agents', agents] ].filter(([, values]) => values.length).map(([label, values]) => `${label}: ${values.map(item => `${item.name}${item.description ? ` — ${item.description}` : ''}`).join('; ')}`).join('\n');
-  const systemPromptAdditions = [ ...rules.map(rule => `# ${rule.path}${rule.attributes.paths ? ` (paths: ${[].concat(rule.attributes.paths).join(', ')})` : ''}\n${rule.body}`), index, notices.length ? `Migration notices:\n${notices.join('\n')}` : '' ].filter(Boolean).join('\n\n');
-  return { rules, skills, commands, agents, hooks, notices, systemPromptAdditions, forwardedSettings: { permissions: migrated.permissions } };
+
+  const migrated = migratePermissions(rawPermissions);
+  notices.push(...migrated.notices);
+  const index = [
+    ['Skills', skills], ['Commands', commands], ['Agents', agents],
+  ].filter(([, values]) => values.length).map(([label, values]) =>
+    `${label}: ${values.map(item => `${item.name}${item.description ? ` — ${item.description}` : ''} (${item.path})`).join('; ')}`,
+  ).join('\n');
+  const systemPromptAdditions = [
+    ...rules.map(rule => `# ${rule.path}${rule.attributes.paths ? ` (paths: ${[].concat(rule.attributes.paths).join(', ')})` : ''}\n${rule.body}`),
+    index,
+  ].filter(Boolean).join('\n\n');
+  return { rules, skills, commands, agents, notices, systemPromptAdditions, forwardedSettings: { permissions: migrated.permissions } };
 }

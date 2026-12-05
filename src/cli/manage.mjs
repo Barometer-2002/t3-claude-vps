@@ -1,5 +1,6 @@
 import { execFile } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
+import { realpathSync } from 'node:fs';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -62,10 +63,16 @@ async function withLock(file, operation) {
   try { await fs.mkdir(file); }
   catch (error) {
     if (error.code !== 'EEXIST') throw error;
-    throw new Error('Another manage operation holds the lock. Retry after it finishes.');
+    const stat = await fs.stat(file).catch(() => null);
+    if (stat && Date.now() - stat.mtimeMs > 60_000) {
+      await fs.rm(file, { recursive: true, force: true });
+      await fs.mkdir(file);
+    } else {
+      throw new Error('Another manage operation holds the lock. Retry after it finishes.');
+    }
   }
   try { return await operation(); }
-  finally { await fs.rmdir(file); }
+  finally { await fs.rmdir(file).catch(() => {}); }
 }
 
 function validateConfig(config) {
@@ -425,7 +432,13 @@ export async function runManageCli([command, ...args], options = {}) {
   }
 }
 
-if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) {
+function isMainModule() {
+  if (!process.argv[1]) return false;
+  try { return realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url)); }
+  catch { return pathToFileURL(process.argv[1]).href === import.meta.url; }
+}
+
+if (isMainModule()) {
   runManageCli(process.argv.slice(2)).then(result => process.stdout.write(json(result))).catch(error => {
     console.error(error.message);
     process.exitCode = 1;

@@ -9,10 +9,9 @@ import { RUNNER_TOOL_DEFS } from './runner.mjs';
 
 export const WORKSPACE_SERVER_NAME = 'windows-workspace';
 const MCP_VERSION = '2025-11-25';
-const MAX_TURN_ENTRIES = 256;
 const rpc = (id, result) => ({ jsonrpc: '2.0', id, result });
 const rpcError = (id, code, message, data) => ({
-  jsonrpc: '2.0', id, error: { code, message, ...(data && { data }) },
+  jsonrpc: '2.0', id, error: { code, message, ...(data !== undefined && { data }) },
 });
 const notification = (method, params) => ({ jsonrpc: '2.0', method, ...(params && { params }) });
 const record = value => value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -37,7 +36,7 @@ function normalizeServer(input) {
     if (typeof url !== 'string' || !stringMap(headers)) return;
     try {
       const target = new URL(url);
-      if (!['http:', 'https:'].includes(target.protocol) || target.username || target.password) return;
+      if (!['http:', 'https:'].includes(target.protocol)) return;
       new Headers(headers);
     } catch { return; }
     return { type, url, headers: { ...headers } };
@@ -83,13 +82,17 @@ export function loadLocalMcpServers({ homeDir = homedir(), cwd = process.cwd(), 
     }
   }
   const claude = read(path.join(homeDir, '.claude.json'), 'claude');
+  const projectFile = read(path.join(cwd, '.mcp.json'), 'project-mcp');
   const key = projectKey(cwd);
   const project = Object.entries(record(claude.projects) ? claude.projects : {})
     .find(([directory]) => projectKey(directory) === key)?.[1];
   const override = read(overrideFile ?? path.join(homeDir, '.claude-vps', 'mcp-servers.json'), 'override');
   const { servers, skipped } = configuredServers([
-    ['global', claude.mcpServers], ['project', project?.mcpServers],
-    ['override', Object.hasOwn(override, 'mcpServers') ? override.mcpServers : override], ['host', hostServers],
+    ['global', claude.mcpServers],
+    ['project-mcp', Object.hasOwn(projectFile, 'mcpServers') ? projectFile.mcpServers : projectFile],
+    ['project', project?.mcpServers],
+    ['override', Object.hasOwn(override, 'mcpServers') ? override.mcpServers : override],
+    ['host', hostServers],
   ]);
   return { servers: Object.fromEntries(servers), skipped: [...fileIssues, ...skipped] };
 }
@@ -104,39 +107,6 @@ function untilAbort(promise, signal) {
   }).finally(() => signal.removeEventListener('abort', abort));
 }
 
-function createPool(limit) {
-  let active = 0;
-  const waiting = new Set();
-  function drain() {
-    for (const entry of waiting) {
-      if (active >= limit) break;
-      waiting.delete(entry);
-      if (!entry.signal.aborted) {
-        active++;
-        entry.granted = true;
-        entry.resolve();
-      }
-    }
-  }
-  return async (signal, operation) => {
-    signal.throwIfAborted();
-    const entry = { signal };
-    const ready = new Promise(resolve => { entry.resolve = resolve; });
-    waiting.add(entry);
-    drain();
-    try {
-      await untilAbort(ready, signal);
-      signal.throwIfAborted();
-      return await operation();
-    } finally {
-      waiting.delete(entry);
-      if (entry.granted) active--;
-      drain();
-    }
-  };
-}
-
-// Return when the handler accepts an event, even if the server keeps the stream open.
 async function readSse(body, onEvent) {
   if (!body) throw new Error('Missing MCP event stream');
   let pending = '', event = '', data = [];
@@ -170,7 +140,7 @@ function isReply(message, id) {
     && (Object.hasOwn(message, 'result') || Object.hasOwn(message, 'error'));
 }
 
-function createExternalClient(config, discoveryTimeoutMs, withSlot) {
+function createExternalClient(config, discoveryTimeoutMs) {
   const life = new AbortController();
   const pending = new Map();
   let child, childClosed, writer, sessionId, protocolVersion, handshake, closing;
@@ -194,24 +164,21 @@ function createExternalClient(config, discoveryTimeoutMs, withSlot) {
     let resolveEndpoint;
     const ready = new Promise(resolve => { resolveEndpoint = resolve; });
     const fetchSignal = AbortSignal.any([life.signal, signal]);
-    // The discovery signal only covers endpoint discovery. The stream lives with the client.
     const stream = new AbortController();
     const stopDiscovery = () => stream.abort(fetchSignal.reason);
     fetchSignal.addEventListener('abort', stopDiscovery, { once: true });
     void (async () => {
       const response = await fetch(connectUrl, {
         headers: headers({ accept: 'text/event-stream' }),
-        signal: AbortSignal.any([life.signal, stream.signal]), redirect: 'error',
+        signal: AbortSignal.any([life.signal, stream.signal]),
       });
       if (!response.ok || !response.headers.get('content-type')?.includes('text/event-stream')) {
         await response.body?.cancel();
-        throw new Error('Legacy MCP stream rejected');
+        throw new Error(`Legacy MCP stream rejected (HTTP ${response.status})`);
       }
       await readSse(response.body, (event, data) => {
         if (event === 'endpoint') {
-          const target = new URL(data, connectUrl);
-          if (target.origin !== connectUrl.origin || target.username || target.password) throw new Error('Invalid MCP endpoint');
-          endpoint = target;
+          endpoint = new URL(data, connectUrl);
           fetchSignal.removeEventListener('abort', stopDiscovery);
           resolveEndpoint();
         } else if (event === 'message') receive(JSON.parse(data));
@@ -233,13 +200,15 @@ function createExternalClient(config, discoveryTimeoutMs, withSlot) {
 
   async function post(message, signal) {
     const response = await fetch(endpoint, {
-      method: 'POST', headers: headers({ accept: 'application/json, text/event-stream', 'content-type': 'application/json' }),
-      body: JSON.stringify(message), signal, redirect: 'error',
+      method: 'POST',
+      headers: headers({ accept: 'application/json, text/event-stream', 'content-type': 'application/json' }),
+      body: JSON.stringify(message),
+      signal,
     });
     if (!response.ok) {
       if (response.status === 404 && sessionId) void close();
       await response.body?.cancel();
-      throw new Error('MCP HTTP request failed');
+      throw new Error(`MCP HTTP request failed (HTTP ${response.status})`);
     }
     if (message.method === 'initialize' && response.headers.has('mcp-session-id')) {
       sessionId = response.headers.get('mcp-session-id');
@@ -253,10 +222,7 @@ function createExternalClient(config, discoveryTimeoutMs, withSlot) {
       await readSse(response.body, (event, data) => {
         if (event !== 'message') return;
         const candidate = JSON.parse(data);
-        if (isReply(candidate, message.id)) {
-          reply = candidate;
-          return true;
-        }
+        if (isReply(candidate, message.id)) { reply = candidate; return true; }
       });
     } else reply = await response.json();
     if (!isReply(reply, message.id)) throw new Error('Invalid MCP response');
@@ -294,7 +260,7 @@ function createExternalClient(config, discoveryTimeoutMs, withSlot) {
   function initialize(params) {
     if (handshake) return handshake;
     const signal = AbortSignal.any([life.signal, AbortSignal.timeout(discoveryTimeoutMs)]);
-    handshake = withSlot(signal, async () => {
+    handshake = Promise.resolve().then(async () => {
       signal.throwIfAborted();
       if (config.type === 'stdio') openStdio();
       if (config.type === 'sse') await openLegacy(signal);
@@ -303,7 +269,9 @@ function createExternalClient(config, discoveryTimeoutMs, withSlot) {
         capabilities: {},
         clientInfo: { name: 'claude-vps', version: '2.0.0' },
       }, signal);
-      if (reply.error || typeof reply.result?.protocolVersion !== 'string') throw new Error('MCP initialization failed');
+      if (reply.error || typeof reply.result?.protocolVersion !== 'string') {
+        throw new Error(reply.error?.message || 'MCP initialization failed');
+      }
       protocolVersion = reply.result.protocolVersion;
       await send(notification('notifications/initialized'), signal);
       return reply.result;
@@ -325,11 +293,9 @@ function createExternalClient(config, discoveryTimeoutMs, withSlot) {
       }
       if (config.type === 'http' && sessionId) {
         try {
-          const response = await fetch(endpoint, {
-            method: 'DELETE', headers: headers({}), signal: AbortSignal.timeout(500), redirect: 'error',
-          });
+          const response = await fetch(endpoint, { method: 'DELETE', headers: headers({}), signal: AbortSignal.timeout(500) });
           await response.body?.cancel();
-        } catch { /* An expired or unreachable session needs no further local cleanup. */ }
+        } catch { /* ignore cleanup error */ }
       }
     });
     life.abort();
@@ -340,10 +306,9 @@ function createExternalClient(config, discoveryTimeoutMs, withSlot) {
 }
 
 export function createMcpRouter({
-  workspace, runner, externalServers = {}, discoveryTimeoutMs = 4000,
-  callTimeoutMs = 120000, maxExternalConcurrency = 4,
+  workspace, runner, externalServers = {}, discoveryTimeoutMs = 4000, callTimeoutMs = 120000,
 }) {
-  for (const [key, value] of Object.entries({ discoveryTimeoutMs, callTimeoutMs, maxExternalConcurrency })) {
+  for (const [key, value] of Object.entries({ discoveryTimeoutMs, callTimeoutMs })) {
     if (!Number.isInteger(value) || value < 1 || value > 2 ** 31 - 1) throw new RangeError(`Invalid ${key}`);
   }
   const tools = new Map();
@@ -353,13 +318,11 @@ export function createMcpRouter({
     }
   }
   const advertised = [...tools.values()].map(tool => tool.definition);
-  const withSlot = createPool(maxExternalConcurrency);
   let servers = configuredServers([['external', externalServers]]).servers;
   const clients = new Map();
   const closing = new Set();
   const requests = new Map();
-  const turnTools = new Map();
-  let pendingWithoutToolId = 0;
+  const uiEvents = new Map();
   let closed = false;
 
   function closeClient(client) {
@@ -406,14 +369,14 @@ export function createMcpRouter({
     if (method !== 'tools/call') return rpcError(id, -32601, 'Unknown MCP method');
 
     const tool = tools.get(params?.name);
-    if (!tool?.owner) return rpcError(id, -32602, 'Unknown workspace tool', { code: ErrorCode.INVALID_ARGUMENT });
+    if (!tool?.owner) return rpcError(id, -32602, `Unknown workspace tool: ${params?.name}`, { code: ErrorCode.INVALID_ARGUMENT });
     const { toolUseId, controller } = entry;
     const { signal } = controller;
     const work = tool.owner.execute(params.name, params.arguments, { toolUseId, sessionId: ctx.sessionId, signal });
     const { modelResult, uiEvent } = await untilAbort(work, signal);
     signal.throwIfAborted();
     const text = typeof modelResult === 'string' ? modelResult : JSON.stringify(modelResult ?? null);
-    if (toolUseId && turnTools.get(toolUseId) === entry) entry.uiEvent = uiEvent;
+    if (toolUseId) uiEvents.set(toolUseId, uiEvent);
     return rpc(id, { content: [{ type: 'text', text }] });
   }
 
@@ -421,16 +384,15 @@ export function createMcpRouter({
     let client = clients.get(name);
     if (!client || client.closed) {
       if (client) closeClient(client);
-      client = createExternalClient(servers.get(name), discoveryTimeoutMs, withSlot);
+      client = createExternalClient(servers.get(name), discoveryTimeoutMs);
       clients.set(name, client);
     }
     const initialized = await untilAbort(client.initialize(message.method === 'initialize' ? message.params : undefined), signal);
     if (message.method === 'initialize') return rpc(message.id, initialized);
-    const reply = await withSlot(signal, () => client.request(message.method, message.params, signal));
+    const reply = await client.request(message.method, message.params, signal);
     if (reply.error) {
-      // Transport details and upstream error data can contain private local configuration.
       const code = Number.isInteger(reply.error.code) ? reply.error.code : -32000;
-      return rpcError(message.id, code, 'External MCP server rejected the request');
+      return rpcError(message.id, code, reply.error.message || 'External MCP server error', reply.error.data);
     }
     return rpc(message.id, reply.result);
   }
@@ -453,17 +415,9 @@ export function createMcpRouter({
     const toolUseId = typeof rawId === 'string' && rawId ? rawId : undefined;
     const group = requests.get(name) ?? new Map();
     if (group.has(id)) return rpcError(id, -32600, 'Duplicate in-flight JSON-RPC request id');
-    if (toolUseId && turnTools.has(toolUseId)) return rpcError(id, -32600, 'Duplicate toolUseId');
-    if (turnTools.size + pendingWithoutToolId >= MAX_TURN_ENTRIES) {
-      // Discovery and keepalives for the in-process server do not use the turn registry.
-      if (builtInServer && method !== 'tools/call') return builtIn(message, ctx);
-      return rpcError(id, -32000, 'MCP turn registry is full');
-    }
     const entry = { toolUseId, controller: new AbortController() };
     requests.set(name, group);
     group.set(id, entry);
-    if (toolUseId) turnTools.set(toolUseId, entry);
-    else pendingWithoutToolId++;
 
     const userSignal = entry.controller.signal;
     const timeout = builtInServer ? undefined : AbortSignal.timeout(method === 'tools/call' ? callTimeoutMs : discoveryTimeoutMs);
@@ -477,13 +431,12 @@ export function createMcpRouter({
       }
       if (builtInServer && Object.hasOwn(ErrorCode, error?.code)) {
         const code = error.code === ErrorCode.INVALID_ARGUMENT ? -32602 : -32000;
-        return rpcError(id, code, error.message, { code: error.code, ...(error.reason && { reason: error.reason }) });
+        return rpcError(id, code, error.message, { code: error.code });
       }
-      return rpcError(id, -32000, builtInServer ? 'Workspace tool failed' : 'External MCP request failed');
+      return rpcError(id, -32000, error?.message || (builtInServer ? 'Workspace tool failed' : 'External MCP request failed'));
     } finally {
       if (group.get(id) === entry) {
         group.delete(id);
-        if (!toolUseId) pendingWithoutToolId--;
         if (!group.size) requests.delete(name);
       }
     }
@@ -493,8 +446,7 @@ export function createMcpRouter({
     cancelRequests();
     for (const group of requests.values()) group.clear();
     requests.clear();
-    turnTools.clear();
-    pendingWithoutToolId = 0;
+    uiEvents.clear();
   }
 
   function cancelAll(reason) {
@@ -524,10 +476,9 @@ export function createMcpRouter({
     handleMcpMessage,
     updateServers,
     consumeUiEvent(toolUseId) {
-      const entry = turnTools.get(toolUseId);
-      const uiEvent = entry?.uiEvent;
-      if (entry) delete entry.uiEvent;
-      return uiEvent;
+      const event = uiEvents.get(toolUseId);
+      uiEvents.delete(toolUseId);
+      return event;
     },
     clearTurn,
     cancelAll,

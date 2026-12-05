@@ -8,20 +8,10 @@ const usageWindows = new Set(['five_hour', 'seven_day']);
 const workspacePrefix = 'mcp__windows-workspace__';
 const toolNames = new Map(Object.entries({
   read: 'Read', edit: 'Edit', write: 'Write', list: 'Glob', search: 'Grep',
-  run: 'Bash', job: 'Bash', job_control: 'Bash', skill: 'Skill', media: 'Read',
+  run: 'Bash', job: 'Bash', job_control: 'Bash', media: 'Read',
 }));
-const builtInCommands = new Set([
-  'add-dir', 'agents', 'btw', 'bug', 'chrome', 'clear', 'color', 'compact', 'config',
-  'context', 'copy', 'cost', 'debug', 'desktop', 'diff', 'doctor', 'effort', 'exit',
-  'export', 'fast', 'feedback', 'fork', 'help', 'hooks', 'ide', 'init', 'insights',
-  'install-github-app', 'install-slack-app', 'keybindings', 'login', 'logout', 'loop',
-  'mcp', 'memory', 'model', 'output-style', 'permissions', 'plan', 'plugin', 'plugins',
-  'pr-comments', 'privacy-settings', 'quit', 'release-notes', 'reload-plugins',
-  'remote-control', 'rename', 'reset', 'resume', 'review', 'rewind', 'sandbox', 'security-review',
-  'skills', 'stats', 'status', 'statusline', 'stickers', 'tasks', 'teleport',
-  'terminal-setup', 'theme', 'todos', 'ultrareview', 'upgrade', 'usage', 'vim', 'voice',
-]);
-const persistent = new Set(['projectSettings', 'localSettings', 'userSettings']);
+const builtInCommands = new Set(['help', 'clear', 'compact', 'model', 'cost', 'status', 'resume', 'exit', 'quit']);
+const persistent = new Set(['projectSettings', 'localSettings']);
 const record = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 const defined = object => Object.fromEntries(Object.entries(object).filter(([, value]) => value !== undefined));
 const taskNotification = frame => frame.origin?.kind === 'task-notification';
@@ -34,17 +24,16 @@ function presentInput(kind, input = {}) {
       limit: limit ?? (endLine === undefined ? undefined : endLine - (startLine ?? 1) + 1),
     });
     case 'media': return defined({ file_path: path });
-    case 'edit': return defined({ file_path: path, old_string: input.oldText, new_string: input.newText, replace_all: false });
+    case 'edit': return defined({ file_path: path, old_string: input.oldText, new_string: input.newText, replace_all: Boolean(input.replaceAll) });
     case 'write': return defined({ file_path: path, content: input.content });
-    case 'list': return defined({ pattern: '*', path });
-    case 'search': return defined({ pattern: input.pattern, path, output_mode: 'content', head_limit: limit, offset });
+    case 'list': return defined({ pattern: input.pattern ?? '*', path });
+    case 'search': return defined({ pattern: input.pattern, path, glob: input.glob, output_mode: 'content', head_limit: limit, offset });
     case 'run': return defined({
       command: input.script ?? (input.executable === undefined ? undefined
         : [input.executable, ...(input.args ?? [])].map(arg => /\s/.test(arg) ? JSON.stringify(arg) : arg).join(' ')),
     });
     case 'job': return { command: `job ${input.operation ?? 'status'} ${input.jobId ?? ''}`.trimEnd() };
     case 'job_control': return { command: `job cancel ${input.jobId ?? ''}`.trimEnd() };
-    case 'skill': return defined({ skill: input.id?.split(':').slice(1).join(':') || input.id, args: path });
     default: return input;
   }
 }
@@ -98,7 +87,7 @@ function presentation(tool, event) {
       const text = create ? `File created successfully at: ${filePath}` : patch.length
         ? `The file ${filePath} has been updated successfully.` : `The file ${filePath} was unchanged.`;
       const fields = kind === 'edit'
-        ? { oldString: input.oldText, newString: input.newText, replaceAll: false, userModified: false }
+        ? { oldString: input.oldText, newString: input.newText, replaceAll: Boolean(input.replaceAll), userModified: false }
         : { type: create ? 'create' : 'update', content: input.content };
       return { text, result: { ...fields, filePath, structuredPatch: patch } };
     }
@@ -124,7 +113,6 @@ function presentation(tool, event) {
         .filter(Boolean).join('\n\n');
       return { text, result: { stdout, stderr, interrupted: event.status === 'killed', isImage: false } };
     }
-    case 'skill': return { text: event.content };
     case 'media': return { text: `Staged ${filePath}`, result: { file_path: filePath } };
     default: return {};
   }
@@ -162,6 +150,7 @@ export function createT3Adapter({
   let queue = Promise.resolve();
   let turn;
   let usage;
+  let lastUsageAt = -Infinity;
   let closed = false;
   let sessionId = initialSessionId;
 
@@ -345,11 +334,16 @@ export function createT3Adapter({
     return enqueue(async () => {
       sessionId = message.session_id ?? sessionId;
       if (ending) {
-        if (currentTurn && !currentTurn.aborted && !closed && !usage && currentTurn.windows.size < usageWindows.size
-            && performance.now() - currentTurn.started >= usageIntervalMs) {
-          const response = await fetchUsage();
-          if (!currentTurn.aborted && !closed) {
-            for (const event of usageEvents(response, sessionId)) toHost(event);
+        if (currentTurn && !currentTurn.aborted && !closed && !usage) {
+          if (currentTurn.windows.size >= usageWindows.size) {
+            lastUsageAt = performance.now();
+          } else if (performance.now() - lastUsageAt >= usageIntervalMs) {
+            const response = await fetchUsage();
+            if (!currentTurn.aborted && !closed) {
+              const events = usageEvents(response, sessionId);
+              if (events.length) lastUsageAt = performance.now();
+              for (const event of events) toHost(event);
+            }
           }
         }
         mcpRouter.clearTurn();

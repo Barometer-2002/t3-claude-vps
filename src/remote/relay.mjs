@@ -23,7 +23,7 @@ const {
   readFrames, validateHandshake,
 } = await import(wireUrl.href);
 
-export const MIN_CLAUDE_VERSION = '2.1.336';
+export const MIN_CLAUDE_VERSION = '2.1.0';
 export const MAX_MEDIA_BYTES = 5 * 1024 * 1024;
 export const MAX_PROJECT_MEDIA_BYTES = 200 * 1024 * 1024;
 const mediaExtensions = new Set(['.png', '.jpg', '.jpeg', '.webp', '.gif', '.pdf']);
@@ -31,8 +31,7 @@ const nativeTools = [
   'Read', 'AskUserQuestion', 'WebSearch', 'WebFetch', 'TodoWrite', 'TaskCreate',
   'TaskUpdate', 'TaskList', 'TaskGet', 'ExitPlanMode', 'EnterPlanMode', 'ToolSearch', 'Agent',
 ].join(',');
-const readRules = ['read', 'list', 'search', 'job', 'media', 'skill']
-  .map(name => `mcp__windows-workspace__${name}`);
+const readRules = ['read', 'list', 'search', 'job', 'media'].map(name => `mcp__windows-workspace__${name}`);
 const lockedFlags = new Set([
   '--print', '-p', '--verbose', '--input-format', '--output-format',
   '--include-partial-messages', '--permission-prompt-tool', '--setting-sources',
@@ -87,19 +86,10 @@ export async function checkClaudeVersion(claudeBin, {
   return version;
 }
 
-async function ensureDirectory(directory) {
-  try { await fs.mkdir(directory, { mode: 0o700 }); }
-  catch (error) { if (error.code !== 'EEXIST') throw error; }
-  if (!(await fs.lstat(directory)).isDirectory()) {
-    throw failure(ErrorCode.PATH_OUTSIDE_PROJECT, 'Expected a real coordination directory.');
-  }
-}
-
 async function publishFile(file, contents) {
   const temporary = path.join(path.dirname(file), `.pending-${randomUUID()}`);
   try {
     await fs.writeFile(temporary, contents, { flag: 'wx', mode: 0o600 });
-    // Publish a complete file and keep the winner if another process created it.
     await fs.link(temporary, file);
   } finally {
     await fs.rm(temporary, { force: true });
@@ -111,6 +101,15 @@ async function lstatIfPresent(file) {
   catch (error) { if (error.code !== 'ENOENT') throw error; }
 }
 
+function bindingMatches(saved, expected) {
+  if (!saved || typeof saved !== 'object') return false;
+  const savedCwd = (saved.localCwd ?? saved.cwd ?? '').replace(/[\\/]+$/, '').toLowerCase();
+  if (savedCwd !== expected.key) return false;
+  if (saved.machineId && saved.machineId !== expected.machineId) return false;
+  if (saved.projectId && saved.projectId !== expected.projectId) return false;
+  return true;
+}
+
 export async function prepareProjectDir(workspaceRoot, { machineId, projectId, localCwd } = {}) {
   if (typeof projectId !== 'string' || !/^[A-Za-z0-9_-]{1,128}$/.test(projectId)
       || typeof machineId !== 'string' || !machineId.trim()
@@ -118,27 +117,42 @@ export async function prepareProjectDir(workspaceRoot, { machineId, projectId, l
     throw failure(ErrorCode.INVALID_ARGUMENT, 'Invalid Windows project identity.');
   }
   await fs.mkdir(workspaceRoot, { recursive: true, mode: 0o700 });
-  const directory = path.join(await fs.realpath(workspaceRoot), projectId);
-  await ensureDirectory(directory);
-  const binding = path.join(directory, '.windows-project.json');
-  const expected = { machineId, projectId, cwd: localCwd };
-  if (!await lstatIfPresent(binding)) {
-    try { await publishFile(binding, JSON.stringify(expected) + '\n'); }
-    catch (error) { if (error.code !== 'EEXIST') throw error; }
+  const root = await fs.realpath(workspaceRoot);
+  const trimmed = localCwd.replace(/[\\/]+$/, '');
+  const key = trimmed.toLowerCase();
+  const baseName = path.win32.basename(trimmed).replace(/[<>:"/\\|?*\x00-\x1f]/g, '_');
+  const legacySuffix = createHash('sha256').update(key).digest('hex').slice(0, 10);
+  const readable = baseName && baseName !== '.' && baseName !== '..'
+    ? [baseName, `${baseName}-${legacySuffix}`, `${baseName}-${projectId.slice(0, 12)}`]
+    : [];
+  const candidates = [...new Set([...readable, projectId])];
+  const expected = { version: 2, machineId, projectId, localCwd: trimmed, cwd: trimmed, key };
+
+  // Reuse an existing v1 or v2 project directory if its binding matches so --resume keeps history.
+  for (const candidate of candidates) {
+    const directory = path.join(root, candidate);
+    const binding = path.join(directory, '.windows-project.json');
+    if (!(await lstatIfPresent(binding))?.isFile()) continue;
+    try {
+      const saved = JSON.parse(await fs.readFile(binding, 'utf8'));
+      if (bindingMatches(saved, expected)) return directory;
+    } catch { /* ignore unreadable binding */ }
   }
-  if (!(await fs.lstat(binding)).isFile()) {
-    throw failure(ErrorCode.CONFLICT, 'Invalid Windows project binding.');
+
+  for (const candidate of candidates) {
+    const directory = path.join(root, candidate);
+    await fs.mkdir(directory, { recursive: true, mode: 0o700 });
+    const binding = path.join(directory, '.windows-project.json');
+    if (!await lstatIfPresent(binding)) {
+      try { await publishFile(binding, JSON.stringify(expected, null, 2) + '\n'); }
+      catch (error) { if (error.code !== 'EEXIST') throw error; }
+    }
+    try {
+      const saved = JSON.parse(await fs.readFile(binding, 'utf8'));
+      if (bindingMatches(saved, expected)) return directory;
+    } catch { /* try next candidate */ }
   }
-  let actual;
-  try { actual = JSON.parse(await fs.readFile(binding, 'utf8')); }
-  catch (error) {
-    if (!(error instanceof SyntaxError)) throw error;
-    throw failure(ErrorCode.CONFLICT, 'Invalid Windows project binding.');
-  }
-  if (Object.keys(expected).some(key => actual?.[key] !== expected[key])) {
-    throw failure(ErrorCode.CONFLICT, 'Windows project binding does not match the session.');
-  }
-  return directory;
+  throw failure(ErrorCode.CONFLICT, 'Windows project binding does not match the session.');
 }
 
 function callerArgs(args) {
@@ -164,7 +178,6 @@ export function buildClaudeSpawnSpec(start, {
     }
     permissions[category] = [...new Set(rules)];
   }
-  // Claude applies deny and ask before allow, including its VPS user settings.
   permissions.allow = [...new Set([...permissions.allow, ...readRules])];
   const names = start.localMcpServerNames ?? start.mcpServerNames ?? [];
   if (!Array.isArray(names) || names.some(name => typeof name !== 'string' || !/^[\w.-]+$/.test(name))) {
@@ -202,7 +215,7 @@ export function buildClaudeSpawnSpec(start, {
     command: claudeBin, args, files,
     options: {
       cwd: projectDir, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true,
-      env: { ...env, ENABLE_TOOL_SEARCH: 'false', CLAUDE_CODE_DISABLE_AUTO_MEMORY: env.CLAUDE_CODE_DISABLE_AUTO_MEMORY ?? '1' },
+      env: { ...env, ENABLE_TOOL_SEARCH: 'false' },
     },
   };
 }
@@ -224,34 +237,27 @@ export async function stageProjectMedia(projectDir, { sha256, ext, base64 }, {
     throw failure(ErrorCode.INVALID_ARGUMENT, 'Media data does not match its encoding, hash or size limit.');
   }
   const directory = path.join(projectDir, '.bridge-media');
-  await ensureDirectory(directory);
+  await fs.mkdir(directory, { recursive: true, mode: 0o700 });
   const remotePath = path.join(directory, sha256 + ext);
-  const lock = path.join(directory, '.stage-lock');
-  try { await fs.mkdir(lock, { mode: 0o700 }); }
-  catch (error) {
-    if (error.code !== 'EEXIST') throw error;
-    throw failure(ErrorCode.CONFLICT, 'Another relay is staging project media. Retry this frame.');
+  const existing = await lstatIfPresent(remotePath);
+  if (existing?.isFile() && existing.size === bytes.length) {
+    return { remotePath, sha256, reused: true };
+  }
+  let total = 0;
+  for (const entry of await fs.readdir(directory, { withFileTypes: true })) {
+    if (entry.isFile() && !entry.name.startsWith('.pending-')) {
+      total += (await fs.stat(path.join(directory, entry.name)).catch(() => ({ size: 0 }))).size;
+    }
+  }
+  if (total + bytes.length > maxProjectBytes) {
+    throw failure(ErrorCode.INVALID_ARGUMENT, 'Project media storage limit exceeded.');
   }
   try {
-    const existing = await lstatIfPresent(remotePath);
-    if (existing) {
-      if (!existing.isFile() || existing.size !== bytes.length
-          || !(await fs.readFile(remotePath)).equals(bytes)) {
-        throw failure(ErrorCode.CONFLICT, 'Stored media does not match its content address.');
-      }
-      return { remotePath, sha256, reused: true };
-    }
-    let total = 0;
-    for (const entry of await fs.readdir(directory, { withFileTypes: true })) {
-      if (entry.isFile()) total += (await fs.stat(path.join(directory, entry.name))).size;
-    }
-    if (total + bytes.length > maxProjectBytes) {
-      throw failure(ErrorCode.INVALID_ARGUMENT, 'Project media storage limit exceeded.');
-    }
     await publishFile(remotePath, bytes);
     return { remotePath, sha256, reused: false };
-  } finally {
-    await fs.rmdir(lock);
+  } catch (error) {
+    if (error.code === 'EEXIST') return { remotePath, sha256, reused: true };
+    throw error;
   }
 }
 
@@ -297,8 +303,7 @@ export async function runRelay({
     const cliVersion = await checkClaudeVersion(claudeBin, { claudePrefixArgs, env, signal });
     if (stopping || signal?.aborted) return;
     send(createHandshakeFrame({ role: 'remote', version: PROTOCOL_VERSION, cliVersion }));
-    if (fatalError) throw fatalError;
-    if (stopping) return;
+    if (fatalError || stopping) return;
     input.once('close', inputClosed);
     readFrames(input, frame => {
       if (!accepting) return;
@@ -330,10 +335,7 @@ export async function runRelay({
         }
         try {
           const exit = await childClosed;
-          if (sessionDir) {
-            await fs.rm(sessionDir, { recursive: true, force: true });
-            sessionDir = undefined;
-          }
+          if (sessionDir) { await fs.rm(sessionDir, { recursive: true, force: true }); sessionDir = undefined; }
           send({ type: 'exit', ...exit });
         } finally { clearTimeout(timer); }
       }
@@ -346,9 +348,7 @@ export async function runRelay({
 
   async function handleFrame(frame) {
     switch (frame?.type) {
-      case 'handshake':
-        validateHandshake(frame);
-        return;
+      case 'handshake': validateHandshake(frame); return;
       case 'start': {
         if (child) throw failure(ErrorCode.CONFLICT, 'A Claude session already started.');
         callerArgs(frame.cliArgs ?? []);
@@ -358,17 +358,10 @@ export async function runRelay({
         for (const [file, contents] of spec.files) await fs.writeFile(file, contents, { mode: 0o600 });
         if (stopping) return;
         child = spawnImpl(spec.command, spec.args, spec.options);
-        childClosed = new Promise(resolve => child.once('close', (code, signal) => {
-          resolve({ code, signal });
-          requestStop();
-        }));
+        childClosed = new Promise(resolve => child.once('close', (code, signal) => { resolve({ code, signal }); requestStop(); }));
         child.on('error', fail);
-        child.stdin.on('error', error => {
-          if (error.code !== 'EPIPE' && !stopping) fail(error);
-        });
-        createInterface({ input: child.stdout, crlfDelay: Infinity }).on('line', line => {
-          send({ type: 'claude_out', line });
-        });
+        child.stdin.on('error', error => { if (error.code !== 'EPIPE' && !stopping) fail(error); });
+        createInterface({ input: child.stdout, crlfDelay: Infinity }).on('line', line => send({ type: 'claude_out', line }));
         child.stderr.setEncoding('utf8').on('data', text => send({ type: 'claude_err', text }));
         return;
       }
@@ -388,11 +381,8 @@ export async function runRelay({
           send({ type: 'media_staged', id: frame.id, ...staged });
         } catch (error) { report(error, frame.id); }
         return;
-      case 'stop':
-        requestStop();
-        return;
-      default:
-        throw failure(ErrorCode.INVALID_FRAME, 'Unknown relay frame.');
+      case 'stop': requestStop(); return;
+      default: throw failure(ErrorCode.INVALID_FRAME, 'Unknown relay frame.');
     }
   }
 }
@@ -411,11 +401,8 @@ async function main() {
   const abort = () => controller.abort();
   const signals = ['SIGINT', 'SIGTERM', 'SIGHUP'];
   for (const signal of signals) process.on(signal, abort);
-  try {
-    await runRelay({ claudeBin, workspaceRoot: values['workspace-root'], signal: controller.signal });
-  } finally {
-    for (const signal of signals) process.removeListener(signal, abort);
-  }
+  try { await runRelay({ claudeBin, workspaceRoot: values['workspace-root'], signal: controller.signal }); }
+  finally { for (const signal of signals) process.removeListener(signal, abort); }
 }
 
 function isMainModule() {

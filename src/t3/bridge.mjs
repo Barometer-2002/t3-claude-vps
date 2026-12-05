@@ -171,7 +171,7 @@ async function parseJsonOrFile(value, cwd, flag) {
 }
 
 async function loadSessionInputs(options, config, cwd) {
-  const { addDirs, appendPrompts, mcpConfigs, settings } = options;
+  const { appendPrompts, mcpConfigs, settings } = options;
   const hostServers = {};
   for (const value of mcpConfigs) {
     const data = await parseJsonOrFile(value, cwd, '--mcp-config');
@@ -197,7 +197,6 @@ async function loadSessionInputs(options, config, cwd) {
   return {
     externalServers, sdkServers, permissions,
     prompts: await Promise.all(appendPrompts.map(part => part.text ?? fs.readFile(path.resolve(cwd, part.file), 'utf8'))),
-    mediaRoots: [...config.authorizedMediaRoots ?? [], ...addDirs].map(dir => path.resolve(cwd, dir)),
   };
 }
 
@@ -308,10 +307,9 @@ async function runSession(options, config, io, sshOptions) {
       if (await fs.stat(candidate).then(stat => stat.isFile(), () => false)) { supervisorExe = candidate; break; }
     }
     const runner = createRunner({
-      project, supervisorExe, logDir: path.join(config.stateDir, 'jobs', project.projectId),
+      project, supervisorExe,
       pwshExecutable: config.pwshExecutable, consoleEncoding: config.consoleEncoding,
     });
-    const previousJobs = options.resumeSessionId && await runner.formatInterruptedSummary(options.resumeSessionId);
     if (stopReason) return stopReason.code;
     const stageMedia = ({ sha256, ext, base64 }) => new Promise((resolve, reject) => {
       if (stopReason) { reject(Object.assign(new Error('Session is closing'), { code: ErrorCode.CANCELLED })); return; }
@@ -332,7 +330,7 @@ async function runSession(options, config, io, sshOptions) {
         finish(error);
       }
     });
-    const workspace = createWorkspaceTools({ project, snapshot, stageMedia, authorizedMediaRoots: inputs.mediaRoots });
+    const workspace = createWorkspaceTools({ project, stageMedia });
     router = createMcpRouter({ workspace, runner, externalServers: probeOnly ? {} : inputs.externalServers });
     session = await openSshSession(config, relayCommand(config), {
       sshPath: config.sshPath, ...sshOptions, signal: startup.signal,
@@ -395,7 +393,7 @@ async function runSession(options, config, io, sshOptions) {
           `The working files are on Windows at ${project.cwd}. Use windows-workspace tools for Windows files and commands.`,
           'For images and PDFs, stage them with windows-workspace media before using Read on the returned VPS path.',
         ].join('\n'),
-        appendSystemPrompt: [...inputs.prompts, snapshot.systemPromptAdditions, previousJobs].filter(Boolean).join('\n\n'),
+        appendSystemPrompt: [...inputs.prompts, snapshot.systemPromptAdditions].filter(Boolean).join('\n\n'),
       });
       startInput();
       await stopping;
