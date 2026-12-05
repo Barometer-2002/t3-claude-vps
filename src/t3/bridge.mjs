@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { createHash, randomUUID } from 'node:crypto';
+import { realpathSync } from 'node:fs';
 import fs from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
 import path from 'node:path';
@@ -515,9 +516,15 @@ export async function runBridge(argv = process.argv.slice(2), {
   return 0;
 }
 
-if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) {
-  runBridge().then(code => { process.exitCode = code; }, error => {
+function isMainModule() {
+  if (!process.argv[1]) return false;
+  try { return realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url)); }
+  catch { return pathToFileURL(process.argv[1]).href === import.meta.url; }
+}
+
+if (isMainModule()) {
+  runBridge().then(code => { process.exit(code); }, error => {
     process.stderr.write(`claude-vps: ${error.message}\n`);
-    process.exitCode = 1;
+    process.exit(1);
   });
 }
