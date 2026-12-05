@@ -156,7 +156,13 @@ export async function loadProjectSnapshot(cwd, { homeDir = os.homedir(), stateDi
     return result;
   }
   async function catalog(file, kind, target) {
-    const { attributes } = frontmatter(await read(file));
+    let attributes = {};
+    try {
+      ({ attributes } = frontmatter(await read(file)));
+    } catch (err) {
+      notices.push(`Skipped invalid ${kind} frontmatter (${file}): ${err.message}`);
+      return;
+    }
     const name = typeof attributes.name === 'string' && attributes.name || (kind === 'skill' ? path.basename(path.dirname(file)) : path.basename(file, '.md'));
     target.push({ name, path: file, ...attributes });
     if (kind === 'agent') {
