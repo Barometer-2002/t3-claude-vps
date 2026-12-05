@@ -276,7 +276,7 @@ function unifiedDiff(file, before, after, creating) {
     const hunk = rows.slice(start, end);
     const oldCount = hunk.filter(([op]) => op !== '+').length;
     const newCount = hunk.filter(([op]) => op !== '-').length;
-    output.push(`@@ -${oldCount ? oldLine : oldLine - 1},${oldCount} +${newCount ? newLine : newLine - 1},${newCount} @@\n`);
+    output.push(`@@ -${oldCount ? oldLine : Math.max(0, oldLine - 1)},${oldCount} +${newCount ? newLine : Math.max(0, newLine - 1)},${newCount} @@\n`);
     for (const [op, line] of hunk) output.push(`${op}${line}${line.endsWith('\n') ? '' : '\n\\ No newline at end of file\n'}`);
   }
   return output.join('');
