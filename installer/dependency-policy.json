@@ -1,8 +1,0 @@
-{
-  "schemaVersion": 2,
-  "package": "@codexhost/cli",
-  "track": "latest",
-  "minimumVersion": "0.20.0",
-  "pluginApiVersion": 1,
-  "bridgeProtocol": 3
-}
