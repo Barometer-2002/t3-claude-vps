@@ -3,7 +3,7 @@
   "version": "2.0.0-alpha.1",
   "private": true,
   "type": "module",
-  "description": "Minimalist T3 Code to VPS Claude Code bridge (v2 from-scratch architecture)",
+  "description": "Windows T3 Code and ACP bridge for Claude Code on a Linux VPS",
   "engines": {
     "node": ">=22.0.0"
   },

@@ -9,6 +9,7 @@ import { RUNNER_TOOL_DEFS } from './runner.mjs';
 
 export const WORKSPACE_SERVER_NAME = 'windows-workspace';
 const MCP_VERSION = '2025-11-25';
+const SUPPORTED_MCP_VERSIONS = new Set(['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05']);
 const rpc = (id, result) => ({ jsonrpc: '2.0', id, result });
 const rpcError = (id, code, message, data) => ({
   jsonrpc: '2.0', id, error: { code, message, ...(data !== undefined && { data }) },
@@ -21,15 +22,63 @@ export function isReservedWorkspaceServerName(name) {
   return typeof name === 'string' && /^windows[-_]workspace$/i.test(name);
 }
 
+function toolLoading(config) {
+  return typeof config?.alwaysLoad === 'boolean' ? { alwaysLoad: config.alwaysLoad } : {};
+}
+
+function normalizeToolList(value) {
+  if (value === undefined) return undefined;
+  if (!Array.isArray(value)) return null;
+  const items = [];
+  for (const item of value) {
+    if (typeof item !== 'string' || !item.trim() || item.includes('\0')) return null;
+    items.push(item.trim());
+  }
+  return [...new Set(items)];
+}
+
+function toolFilter(config) {
+  const allowedTools = normalizeToolList(config?.allowedTools);
+  const disabledTools = normalizeToolList(config?.disabledTools);
+  if (allowedTools === null || disabledTools === null) return null;
+  return {
+    ...(allowedTools !== undefined && { allowedTools }),
+    ...(disabledTools !== undefined && { disabledTools }),
+  };
+}
+
+export function isToolPermitted(filter, toolName) {
+  if (!filter || typeof toolName !== 'string') return true;
+  if (Array.isArray(filter.disabledTools) && filter.disabledTools.includes(toolName)) return false;
+  if (Array.isArray(filter.allowedTools) && !filter.allowedTools.includes(toolName)) return false;
+  return true;
+}
+
+export function sdkMcpServer(name, config) {
+  return { type: 'sdk', name: config?.name ?? name, ...toolLoading(config) };
+}
+
+export function rememberMcpToolAnnotations(previous, result) {
+  const tools = new Map(previous);
+  for (const tool of Array.isArray(result?.tools) ? result.tools : []) {
+    if (typeof tool?.name !== 'string') continue;
+    const readOnly = tool.annotations?.readOnlyHint === true && tool.annotations?.destructiveHint === false;
+    tools.set(tool.name, readOnly && tools.get(tool.name) !== false);
+  }
+  return tools;
+}
+
 function normalizeServer(input) {
   if (!record(input)) return;
+  const filter = toolFilter(input);
+  if (filter === null) return;
   const type = input.type ?? (input.command ? 'stdio' : undefined);
   if (type === 'stdio') {
     const { command, args = [], env = {} } = input;
     if (typeof command !== 'string' || !command.trim() || command.includes('\0')
       || !Array.isArray(args) || !args.every(arg => typeof arg === 'string' && !arg.includes('\0'))
       || !stringMap(env) || Object.entries(env).some(([key, value]) => !key || /[=\0]/.test(key) || value.includes('\0'))) return;
-    return { type, command, args: [...args], env: { ...env } };
+    return { type, command, args: [...args], env: { ...env }, ...toolLoading(input), ...filter };
   }
   if (type === 'http' || type === 'sse') {
     const { url, headers = {} } = input;
@@ -39,7 +88,7 @@ function normalizeServer(input) {
       if (!['http:', 'https:'].includes(target.protocol)) return;
       new Headers(headers);
     } catch { return; }
-    return { type, url, headers: { ...headers } };
+    return { type, url, headers: { ...headers }, ...toolLoading(input), ...filter };
   }
 }
 
@@ -49,7 +98,7 @@ function configuredServers(layers) {
   for (const [source, layer] of layers) {
     const entries = layer instanceof Map ? layer : Object.entries(record(layer) ? layer : {});
     for (const [name, config] of entries) {
-      if (typeof name !== 'string' || !/^[a-zA-Z0-9_-]+$/.test(name) || isReservedWorkspaceServerName(name)) {
+      if (typeof name !== 'string' || !/^[a-zA-Z0-9_-]{1,64}$/.test(name) || isReservedWorkspaceServerName(name)) {
         skipped.push({ name: typeof name === 'string' ? name : '', source, reason: 'invalid-or-reserved-name' });
       } else if (config === null || config?.disabled === true) {
         servers.delete(name);
@@ -307,19 +356,27 @@ function createExternalClient(config, discoveryTimeoutMs) {
 
 export function createMcpRouter({
   workspace, runner, externalServers = {}, discoveryTimeoutMs = 4000, callTimeoutMs = 120000,
+  allowedWorkspaceTools, disabledWorkspaceTools,
 }) {
   for (const [key, value] of Object.entries({ discoveryTimeoutMs, callTimeoutMs })) {
     if (!Number.isInteger(value) || value < 1 || value > 2 ** 31 - 1) throw new RangeError(`Invalid ${key}`);
   }
+  const workspaceFilter = toolFilter({ allowedTools: allowedWorkspaceTools, disabledTools: disabledWorkspaceTools });
+  if (workspaceFilter === null) throw new RangeError('Invalid workspace tool filter');
   const tools = new Map();
   for (const [owner, definitions] of [[workspace, WORKSPACE_TOOL_DEFS], [runner, RUNNER_TOOL_DEFS]]) {
     for (const { uiKind, ...definition } of owner?.tools ?? definitions) {
+      if (!isToolPermitted(workspaceFilter, definition.name)) continue;
       tools.set(definition.name, { owner, definition, uiKind });
     }
   }
-  const advertised = [...tools.values()].map(tool => tool.definition);
+  const coreTools = new Set(['read', 'list', 'search', 'edit', 'write', 'run']);
+  const advertised = [...tools.values()].map(({ definition }) => coreTools.has(definition.name) ? {
+    ...definition, _meta: { ...definition._meta, 'anthropic/alwaysLoad': true },
+  } : definition);
   let servers = configuredServers([['external', externalServers]]).servers;
   const clients = new Map();
+  const toolAnnotations = new WeakMap();
   const closing = new Set();
   const requests = new Map();
   const uiEvents = new Map();
@@ -332,11 +389,11 @@ export function createMcpRouter({
     return done;
   }
 
-  function cancelRequests(server) {
+  function cancelRequests(server, reason) {
     const groups = server === undefined ? requests.values() : [requests.get(server)];
     for (const group of groups) {
       if (!group) continue;
-      for (const entry of group.values()) entry.controller.abort();
+      for (const entry of group.values()) entry.controller.abort(reason);
     }
   }
 
@@ -358,8 +415,9 @@ export function createMcpRouter({
   async function builtIn(message, ctx, entry) {
     const { id, method, params } = message;
     if (method === 'initialize') {
+      const requested = typeof params?.protocolVersion === 'string' ? params.protocolVersion : undefined;
       return rpc(id, {
-        protocolVersion: params?.protocolVersion ?? MCP_VERSION,
+        protocolVersion: requested && SUPPORTED_MCP_VERSIONS.has(requested) ? requested : MCP_VERSION,
         capabilities: { tools: {} },
         serverInfo: { name: WORKSPACE_SERVER_NAME, version: '2.0.0' },
       });
@@ -372,19 +430,26 @@ export function createMcpRouter({
     if (!tool?.owner) return rpcError(id, -32602, `Unknown workspace tool: ${params?.name}`, { code: ErrorCode.INVALID_ARGUMENT });
     const { toolUseId, controller } = entry;
     const { signal } = controller;
-    const work = tool.owner.execute(params.name, params.arguments, { toolUseId, sessionId: ctx.sessionId, signal });
-    const { modelResult, uiEvent } = await untilAbort(work, signal);
+    const work = tool.owner.execute(params.name, params.arguments, {
+      toolUseId, sessionId: ctx.sessionId, signal,
+      isSubToolAllowed: name => isToolPermitted(workspaceFilter, name),
+    });
+    const { modelResult, modelMedia = [], uiEvent } = await untilAbort(work, signal);
     signal.throwIfAborted();
     const text = typeof modelResult === 'string' ? modelResult : JSON.stringify(modelResult ?? null);
     if (toolUseId) uiEvents.set(toolUseId, uiEvent);
-    return rpc(id, { content: [{ type: 'text', text }] });
+    return rpc(id, { content: [{ type: 'text', text }, ...modelMedia] });
   }
 
   async function external(name, message, signal) {
+    const serverConfig = servers.get(name);
+    if (message.method === 'tools/call' && !isToolPermitted(serverConfig, message.params?.name)) {
+      return rpcError(message.id, -32602, `MCP tool ${message.params?.name} is disabled by configuration`, { code: ErrorCode.INVALID_ARGUMENT });
+    }
     let client = clients.get(name);
     if (!client || client.closed) {
       if (client) closeClient(client);
-      client = createExternalClient(servers.get(name), discoveryTimeoutMs);
+      client = createExternalClient(serverConfig, discoveryTimeoutMs);
       clients.set(name, client);
     }
     const initialized = await untilAbort(client.initialize(message.method === 'initialize' ? message.params : undefined), signal);
@@ -394,7 +459,15 @@ export function createMcpRouter({
       const code = Number.isInteger(reply.error.code) ? reply.error.code : -32000;
       return rpcError(message.id, code, reply.error.message || 'External MCP server error', reply.error.data);
     }
-    return rpc(message.id, reply.result);
+    let result = reply.result;
+    if (message.method === 'tools/list') {
+      if (Array.isArray(result?.tools) && (Array.isArray(serverConfig?.allowedTools) || Array.isArray(serverConfig?.disabledTools))) {
+        result = { ...result, tools: result.tools.filter(item => isToolPermitted(serverConfig, item?.name)) };
+      }
+      const previous = message.params?.cursor === undefined ? undefined : toolAnnotations.get(client);
+      toolAnnotations.set(client, rememberMcpToolAnnotations(previous, result));
+    }
+    return rpc(message.id, result);
   }
 
   async function handleMcpMessage(serverName, message, ctx = {}) {
@@ -450,8 +523,14 @@ export function createMcpRouter({
   }
 
   function cancelAll(reason) {
-    cancelRequests();
+    cancelRequests(undefined, { preserveJob: true });
     return runner?.cancelAll?.(reason);
+  }
+
+  // An interrupt stops the calls Claude is waiting on, as Esc does natively. Jobs already
+  // returned to the model as background work continue independently.
+  function cancelInFlight() {
+    cancelRequests();
   }
 
   function closeAll() {
@@ -469,6 +548,10 @@ export function createMcpRouter({
   return {
     isOwnedServer: name => isReservedWorkspaceServerName(name) || servers.has(name),
     listOwnedServerNames: () => [WORKSPACE_SERVER_NAME, ...servers.keys()],
+    isDiscoveredReadOnly(server, tool) {
+      const client = clients.get(server);
+      return client && !client.closed && toolAnnotations.get(client)?.get(tool) === true;
+    },
     getToolMeta(name) {
       const tool = tools.get(name);
       if (tool) return { uiKind: tool.uiKind, annotations: tool.definition.annotations, schema: tool.definition.inputSchema };
@@ -482,6 +565,7 @@ export function createMcpRouter({
     },
     clearTurn,
     cancelAll,
+    cancelInFlight,
     closeAll,
   };
 }

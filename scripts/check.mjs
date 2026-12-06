@@ -11,6 +11,9 @@ const required = [
   'src/shared/wire.mjs', 'src/remote/relay.mjs', 'src/core/ssh.mjs', 'src/core/project.mjs', 'src/core/context.mjs', 'src/core/hooks.mjs',
   'src/core/workspace.mjs', 'src/core/runner.mjs', 'src/core/mcp.mjs', 'src/t3/bridge.mjs',
   'src/t3/adapter.mjs', 'src/cli/manage.mjs', 'src/launcher/launcher.cs',
+  'src/core/config.mjs', 'src/core/persistent-runner.mjs', 'src/core/transcripts.mjs', 'src/core/socks-connect.mjs',
+  'src/shared/mux-streams.mjs', 'src/remote/ssh-mux-server.mjs', 'src/remote/acp-session-mirror.mjs',
+  'acp/claude-vps-acp.mjs', 'acp/session-mirror.mjs', 'acp/workspace-presenter.mjs',
 ];
 
 async function modules(directory) {
@@ -52,11 +55,15 @@ async function main() {
     if (await fs.stat(path.join(root, file)).then(info => info.isFile(), () => false)) existing.add(file);
     else failures.push(`Missing ${file}`);
   }
-  for (const file of [...await modules('src'), ...await modules('scripts')]) {
+  for (const file of [...await modules('src'), ...await modules('scripts'), ...required.filter(file => file.startsWith('acp/'))]) {
     const fullPath = path.join(root, file);
     try { await exec(process.execPath, ['--check', fullPath], { windowsHide: true }); }
     catch (error) { failures.push(error.stderr || error.message); }
     if (file.startsWith('src/')) failures.push(...checkDependencies(file, await fs.readFile(fullPath, 'utf8')));
+  }
+  if (existing.has('acp/claude-vps-acp.mjs')) {
+    try { await exec(process.execPath, [path.join(root, 'acp/claude-vps-acp.mjs'), '--self-test', '--pure'], { windowsHide: true }); }
+    catch (error) { failures.push(`ACP wrapper check failed. ${error.stderr || error.message}`); }
   }
   if (process.platform === 'win32' && existing.has('src/launcher/launcher.cs') && existing.has('src/cli/manage.mjs')) {
     const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'claude-vps-check-'));

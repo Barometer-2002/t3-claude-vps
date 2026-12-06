@@ -1,5 +1,15 @@
 # T3 Code 使用指南
 
+## v2 接入与验证
+
+按 [v2 快速开始](../README.md#快速开始) 部署，再运行 `node .\src\cli\manage.mjs diagnose --live`。在 T3 Code 中选择 `Claude VPS` 并发送一条本地文件读取请求，随后可用测试文件核对审批、Diff 与回合后的额度更新。
+
+桥接读取 Windows 的 `.claude/settings*.json`。`permissions.deny` 优先。Plan 模式阻止写入、命令执行和工具副作用，自定义 MCP 的只读工具需要完成发现、声明 `readOnlyHint: true` 和 `destructiveHint: false`，并由本机权限或 `CLAUDE_VPS_TRUSTED_MCP_SERVERS` 信任。`T3_MCP_ALLOW_TOOLS` 和 `T3_MCP_DENY_TOOLS` 可约束 T3 内置工具。
+
+查看当前的 [功能对照与验收范围](V1-V2-对比.md)。
+
+## v1 使用记录
+
 安装后，T3 Code 用户设置中会注册一个独立的 **Claude VPS** Provider（实例 ID `claude-vps`，驱动 `claudeAgent`），拥有专属 `claude-home`。它与你原有的本机 Claude Provider 完全隔离并存，不改写原 `~/.claude`，也不修改 T3 Code 自身安装包文件。
 
 如想对比 T3 原生接入、`Claude VPS`、T3 + ACP 与纯 ACP 的全部功能差异，见 [四种接入方式全量对比](COMPARISON.md)。

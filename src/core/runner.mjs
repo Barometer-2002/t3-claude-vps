@@ -66,7 +66,10 @@ function integer(value, name, min, max = Number.MAX_SAFE_INTEGER) {
   return value;
 }
 
-async function resolveWorkingDirectory(defaultCwd, requested) {
+export async function resolveWorkingDirectory(defaultCwd, requested) {
+  if (requested !== undefined && (typeof requested !== 'string' || !requested || requested.includes('\0'))) {
+    throw fail(ErrorCode.INVALID_ARGUMENT, 'workingDirectory must be a nonempty path');
+  }
   const expanded = requested === undefined ? defaultCwd
     : requested === '~' ? os.homedir()
       : requested.startsWith('~/') || requested.startsWith('~\\') ? path.join(os.homedir(), requested.slice(2))
@@ -130,7 +133,7 @@ async function resolveShell(configured, cwd) {
   return (await findOnPath('pwsh', cwd)) ?? (await findOnPath('powershell', cwd)) ?? 'powershell.exe';
 }
 
-function buildCommand(args) {
+export function buildCommand(args) {
   const hasScript = Object.hasOwn(args, 'script');
   const validString = value => typeof value === 'string' && !value.includes('\0');
   if (hasScript) {
@@ -147,7 +150,7 @@ function buildCommand(args) {
   return { isScript: false, executable: args.executable, argv, preview: [args.executable, ...argv].join(' ') };
 }
 
-function stripProgress(text) {
+export function stripProgress(text) {
   return text.replace(/(#< CLIXML\r?\n\s*<Objs\b[^>]*>)([\s\S]*?)<\/Objs>/g, (_, header, body) => {
     const remaining = body.replace(/<Obj\b[^>]*\sS=["']progress["'][^>]*>[\s\S]*?<\/Obj>/gi, '');
     return remaining.trim() ? `${header}${remaining}</Objs>` : '';
@@ -215,7 +218,7 @@ async function waitFor(done, ms) {
 }
 
 // The model reads plain terminal text; hosts get the structured fields through uiEvent.
-function modelText(result) {
+export function modelText(result) {
   const clean = text => text.replaceAll('\r\n', '\n').replace(/^\n+|\s+$/g, '');
   const isPage = result.output !== undefined;
   const parts = isPage ? [clean(result.output)]
@@ -228,7 +231,9 @@ function modelText(result) {
   return parts.filter(Boolean).join('\n');
 }
 
-export function createRunner({ project, supervisorExe, logDir, pwshExecutable, consoleEncoding = null, maxLogBytes = 10 * 1024 * 1024 }) {
+export function createRunner({ project, supervisorExe, logDir, pwshExecutable, consoleEncoding = null, maxLogBytes = 10 * 1024 * 1024,
+  makeJobId = randomUUID, beforeSpawn, onSpawn,
+}) {
   const defaultCwd = path.resolve(typeof project === 'string' ? project : project.cwd);
   const ownedLogDir = !logDir;
   const logs = path.resolve(logDir ?? path.join(os.tmpdir(), `claude-vps-jobs-${randomUUID()}`));
@@ -245,6 +250,7 @@ export function createRunner({ project, supervisorExe, logDir, pwshExecutable, c
     return {
       jobId: job.jobId, status: job.status, exitCode: job.exitCode,
       stdout: stdout.preview, stderr: stderr.preview,
+      encodings: { stdout: stdout.encoding, stderr: stderr.encoding },
       stdoutBytes: stdout.bytes, stderrBytes: stderr.bytes,
       stdoutTruncated, stderrTruncated, truncated,
       ...(truncated && { hint: `Output truncated at ${PREVIEW_BYTES} bytes. Use job(jobId="${job.jobId}", operation="output", stream="stdout"|"stderr", offset=${PREVIEW_BYTES}) to read more.` }),
@@ -269,6 +275,8 @@ export function createRunner({ project, supervisorExe, logDir, pwshExecutable, c
       const rawExe = spec.isScript ? await resolveShell(pwshExecutable, cwd) : spec.executable;
       const target = job.reason ? null : await resolveExecutable(rawExe, spec.argv, cwd, pwshExecutable);
       if (!job.reason) {
+        await beforeSpawn?.(job);
+        if (job.reason) return;
         const useSupervisor = Boolean(supervisorExe);
         job.supervised = useSupervisor;
         const child = useSupervisor
@@ -278,12 +286,17 @@ export function createRunner({ project, supervisorExe, logDir, pwshExecutable, c
         child.stdin?.on('error', () => {});
         child.once('error', cause => { job.error = cause.message; });
         const closed = new Promise(resolve => child.once('close', resolve));
-        const [, , code] = await Promise.all([
+        const [, , code, recorded] = await Promise.allSettled([
           job.streams.stdout.drain(child.stdout, maxLogBytes),
           job.streams.stderr.drain(child.stderr, maxLogBytes),
           closed,
+          Promise.resolve().then(() => onSpawn?.(child)).catch(error => {
+            requestCancel(job, 'status recording failed');
+            throw error;
+          }),
         ]);
-        job.exitCode = code;
+        job.exitCode = code.value ?? null;
+        if (recorded.status === 'rejected') job.error ??= recorded.reason.message;
       }
     } catch (cause) { job.error = cause.message; }
     finally {
@@ -337,12 +350,9 @@ export function createRunner({ project, supervisorExe, logDir, pwshExecutable, c
       const callGeneration = generation;
       const waitMs = integer(args.waitMs === undefined ? 30_000 : args.waitMs, 'waitMs', 0, MAX_WAIT_MS);
       const spec = buildCommand(args);
-      if (args.workingDirectory !== undefined && (typeof args.workingDirectory !== 'string' || !args.workingDirectory || args.workingDirectory.includes('\0'))) {
-        throw fail(ErrorCode.INVALID_ARGUMENT, 'workingDirectory must be a nonempty path');
-      }
       const cwd = await resolveWorkingDirectory(defaultCwd, args.workingDirectory);
       if (callGeneration !== generation || ctx.signal?.aborted) throw fail(ErrorCode.CANCELLED, 'Command was cancelled before launch');
-      const jobId = randomUUID();
+      const jobId = makeJobId();
       const jobLogDir = path.join(logs, jobId);
       const job = {
         jobId, logDir: jobLogDir, status: 'running', exitCode: null, reason: null, finished: false,
@@ -382,7 +392,8 @@ export function createRunner({ project, supervisorExe, logDir, pwshExecutable, c
   }
 
   return {
-    tools: RUNNER_TOOL_DEFS, execute, cancelJob,
+    tools: RUNNER_TOOL_DEFS, execute, cancelJob, isFinished: jobId => lookup(jobId).finished,
+    waitForExit: jobId => lookup(jobId).done,
     async cancelAll(reason = 'cancelled') {
       generation++;
       const results = await Promise.all([...active].map(job => cancelJob(job.jobId, reason)));

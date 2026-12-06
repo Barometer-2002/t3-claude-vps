@@ -1,5 +1,26 @@
 # 配置参考
 
+## v2 连接配置
+
+`node .\src\cli\manage.mjs configure --ssh-host my-linux-host` 写入 `%USERPROFILE%\.claude-vps\v2\config.json`。它会读取已有连接配置，复用机器身份和 Windows 项目对应的远端目录。运行桥接时可用 `CLAUDE_VPS_CONFIG` 指定配置文件。
+
+配置文件可以包含按优先级排列的 `sshRoutes`。下例使用 SSH 别名及本机 SOCKS5 代理。
+
+```json
+{
+  "sshHost": "my-linux-host",
+  "sshRoutes": [
+    "my-linux-host",
+    { "kind": "socks5", "host": "my-linux-host", "proxyHost": "127.0.0.1", "proxyPort": 1080 }
+  ],
+  "sshMux": true
+}
+```
+
+`sshMux: true` 允许复用 SSH 会话。`CLAUDE_VPS_SSH_MUX=0` 可在当前进程环境禁用复用。`remoteNode` 和 `remoteClaude` 接受 VPS 上的绝对路径。
+
+## v1 配置记录
+
 项目的连接参数、多线路选路、项目权限规则、可选 MCP 工具与本地环境变量分别配置。连接参数通过 `installer/configure.py` 生成，部署器原子推送到两端。
 
 ---
@@ -52,10 +73,14 @@
 
 ## 项目规则、Hooks 与权限
 
-1. **项目指令**：桥接自动加载 Windows 本机及项目中适用的 `AGENTS.md`、`CLAUDE.md`、`CLAUDE.local.md`、`.claude/CLAUDE.md` 与 `.claude/rules/`（支持 YAML frontmatter `paths` 条件匹配），以及 `.claude/{skills,commands,agents}`。
+1. **项目指令**：SDK 会话首次提交提示词时载入 Windows 的全局项目规则。带 `paths` 的规则及子目录规则在工作区文件工具命中时载入，自动或手动压缩后重新读取当前规则。Skills、命令与 Agent 目录在会话开始时提供。
 2. **本地与项目权限**：从 `.claude/settings.json` 与 `.claude/settings.local.json` 读取 `permissions.allow`、`permissions.ask` 与 `permissions.deny`，严格按 **拒绝 → 询问审批 → 允许** 优先级评估。
 3. **凭据隔离策略**：含 `ANTHROPIC`、`API_KEY`、`TOKEN`、`SECRET`、`PASSWORD`、`CREDENTIAL`、`BASE_URL`、`AUTH` 等敏感关键字的本机环境变量及自定义 MCP Auth 头、URL 与 Stdio 命令绝不发往 VPS。
-4. **Hooks 支持边界**：支持同步 `command` Hook（默认 PowerShell 运行）。遇到桥接未实现的异步/不兼容能力元数据或钩子时显式阻断或警告，不静默放行。
+4. **Hooks 支持边界**：Windows 执行同步 `command` Hook。`SessionStart` 支持启动、恢复、清空及压缩，`PostCompact` 支持压缩后记录。默认使用 Bash，也可在 Hook 中指定 PowerShell。
+
+## MCP 工具发现
+
+工具发现使用 VPS 上 Claude Code 的原生 ToolSearch，继承 `ENABLE_TOOL_SEARCH`。支持工具级加载设置的版本会常驻基础工作区读写、搜索和命令工具，其他 MCP 工具可按需发现。支持服务器级设置的版本可在 Windows MCP 配置中用 `"alwaysLoad": true` 常驻一个服务器，或用 `"alwaysLoad": false` 延迟加载整个服务器。服务器仍可能在启动时响应发现请求。
 
 ---
 

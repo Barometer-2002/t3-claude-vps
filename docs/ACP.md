@@ -1,5 +1,20 @@
 # ACP v1 使用与镜像架构指南
 
+## v2 安装与客户端配置
+
+在 Windows 上完成 [v2 快速开始](../README.md#快速开始) 的 SSH 和配置步骤，再从源码根目录安装。若只使用 ACP，可追加 `--skip-t3`。
+
+```powershell
+node .\src\cli\manage.mjs install --with-acp
+node .\src\cli\manage.mjs diagnose
+```
+
+安装将锁定的 `@agentclientprotocol/claude-agent-acp@0.113.0` 放在对应版本目录。把安装输出中的 `local.acpPath` 填入客户端的自定义 ACP stdio Agent 命令字段。T3 的 `acpRegistry` 可使用 `source: registry`、`agentId: claude-acp` 和对应的 `commandPath`。每次升级后使用新输出的路径。
+
+会话镜像位于 v2 的 `state/acp/claude-config`，列表按项目获取，加载或恢复时按需同步完整会话。客户端显示和所提供的会话操作随宿主而异。[隔离验收范围](V1-V2-对比.md)
+
+## v1 指南记录
+
 在任意支持自定义 **ACP v1 stdio Agent** 的 Windows 客户端（Zed、JetBrains、第三方 ACP 宿主或 T3 Code 的 ACP 通道）中，都可以使用 `claude-vps-acp.exe` 接入远端 VPS 上的 Claude Code。
 
 包装器在内部直接启动官方锁定的 `@agentclientprotocol/claude-agent-acp`（`0.113.0`），通过 `CLAUDE_CODE_EXECUTABLE` 把底层 CLI 指给共享 [Shim](../shim/claude-vps-shim.mjs)，再配合 [工作区展示转换层](../acp/workspace-presenter.mjs) 和 [本地会话镜像](../acp/session-mirror.mjs)，使前端调用表现得尽量贴近本地官方 Claude Code，同时保证账号留在 VPS、文件操作与本地 MCP 留在 Windows。

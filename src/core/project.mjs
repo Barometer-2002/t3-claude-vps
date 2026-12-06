@@ -45,12 +45,14 @@ export async function resolveProjectIdentity(cwd, { stateDir } = {}) {
   for (const dir of ancestors(realCwd).reverse()) {
     if (await exists(path.join(dir, '.git'))) { worktreeRoot = dir; break; }
   }
-  return { machineId, machine: os.hostname(), projectId, cwd: realCwd, worktreeRoot, name: path.basename(realCwd) };
+  const writerId = worktreeRoot ? createHash('sha256').update(`${machineId}\n${worktreeRoot.toLowerCase()}`).digest('hex') : projectId;
+  return { machineId, machine: os.hostname(), projectId, writerId, cwd: realCwd, worktreeRoot, name: path.basename(realCwd) };
 }
 
 export function migratePermissions(rawPermissions = {}) {
   const permissions = { allow: [], ask: [], deny: [] };
   const notices = [];
+  let scopedBash = false;
   for (const category of categories) {
     for (const rule of Array.isArray(rawPermissions?.[category]) ? rawPermissions[category] : []) {
       if (typeof rule !== 'string') continue;
@@ -58,6 +60,10 @@ export function migratePermissions(rawPermissions = {}) {
       if (!match || !Object.hasOwn(tools, match[1])) { permissions[category].push(rule); continue; }
       const mapped = `mcp__windows-workspace__${tools[match[1]]}`;
       if (match[2] === undefined) permissions[category].push(mapped);
+      else if (match[1] === 'Bash') {
+        scopedBash = true;
+        notices.push('Scoped Bash permission rules are evaluated on Windows.');
+      }
       else if (category === 'allow') notices.push(`Dropped scoped allow rule ${rule}; MCP permissions match by tool name.`);
       else {
         permissions.ask.push(mapped);
@@ -65,6 +71,7 @@ export function migratePermissions(rawPermissions = {}) {
       }
     }
   }
+  if (scopedBash) permissions.ask.push('mcp__windows-workspace__run');
   for (const category of categories) permissions[category] = [...new Set(permissions[category])];
   return { permissions, notices };
 }
@@ -114,19 +121,11 @@ function frontmatter(text) {
   return { attributes, body: lines.slice(end + 1).join('\n') };
 }
 
-export async function loadProjectSnapshot(cwd, { homeDir = os.homedir() } = {}) {
-  const realCwd = await directory(cwd);
-  const notices = [];
-  const rules = [];
-  const skills = [];
-  const commands = [];
-  const agents = [];
-  const rawPermissions = { allow: [], ask: [], deny: [] };
-  const seen = new Set();
+function snapshotReader(notices) {
   let bytes = 0;
   let count = 0;
 
-  async function readOptionalText(file) {
+  return async function readOptionalText(file) {
     let data;
     try { data = await fs.readFile(file); }
     catch (error) { if (error.code === 'ENOENT' || error.code === 'ENOTDIR') return null; throw error; }
@@ -137,40 +136,87 @@ export async function loadProjectSnapshot(cwd, { homeDir = os.homedir() } = {}) 
     bytes += data.length;
     count++;
     return data.toString('utf8');
-  }
+  };
+}
 
-  async function readRule(file, depth = 0, stack = new Set()) {
-    if (depth > 5) { notices.push(`Skipped rule import deeper than 5: ${file}`); return; }
-    if (!await exists(file)) return;
-    const real = await fs.realpath(file);
-    if (stack.has(real)) { notices.push(`Rule import cycle skipped: ${file}`); return; }
-    if (seen.has(real)) return;
-    seen.add(real);
-    const text = await readOptionalText(real);
-    if (text === null) return;
-    const parsed = frontmatter(text);
-    rules.push({ path: real, ...parsed });
-    const next = new Set(stack);
-    next.add(real);
+function ruleReader(homeDir, notices, readOptionalText) {
+  const rules = [];
+  const seen = new Set();
+  const parsedFiles = new Map();
+  async function readRule(file, scope, inherited = [], stack = []) {
+    if (stack.length > 5) { notices.push(`Skipped rule import deeper than 5: ${file}`); return; }
+    let real;
+    try { real = await fs.realpath(file); }
+    catch (error) { if (['ENOENT', 'ENOTDIR'].includes(error.code)) return; throw error; }
+    if (stack.includes(real)) { notices.push(`Rule import cycle skipped: ${file}`); return; }
+    if (!parsedFiles.has(real)) {
+      const text = await readOptionalText(real);
+      parsedFiles.set(real, text === null ? null : frontmatter(text));
+    }
+    const parsed = parsedFiles.get(real);
+    if (!parsed) return;
+    const declared = [].concat(parsed.attributes.paths ?? []);
+    if (declared.some(pattern => typeof pattern !== 'string')) {
+      notices.push(`Skipped invalid rule paths: ${file}`);
+      return;
+    }
+    const paths = declared.map(pattern => pattern.trim()).filter(Boolean);
+    // A rule imported by a scoped rule retains the importing rule's restrictions.
+    const pathFilters = paths.length ? [...inherited, paths] : inherited;
+    const key = JSON.stringify([real, scope, pathFilters]);
+    if (seen.has(key)) return;
+    seen.add(key);
+    rules.push({ path: real, scope, pathFilters, ...parsed });
+    const next = [...stack, real];
     for (const match of parsed.body.matchAll(/(?:^|\s)@([^\s`]+\.md)(?=$|\s|[),;])/gm)) {
       const imported = match[1].startsWith('~/') ? path.join(homeDir, match[1].slice(2)) : path.resolve(path.dirname(real), match[1]);
       if (!await exists(imported)) { notices.push(`Rule import not found: ${imported}`); continue; }
-      await readRule(imported, depth + 1, next);
+      await readRule(imported, scope, pathFilters, next);
     }
   }
+  return { rules, readRule };
+}
 
-  async function markdownFiles(dir, recursive = false) {
-    let entries;
-    try { entries = await fs.readdir(dir, { withFileTypes: true }); }
-    catch (error) { if (error.code === 'ENOENT' || error.code === 'ENOTDIR') return []; throw error; }
-    const result = [];
-    for (const entry of entries.sort((a, b) => a.name.localeCompare(b.name))) {
-      const file = path.join(dir, entry.name);
-      if (recursive && entry.isDirectory()) result.push(...await markdownFiles(file, true));
-      else if (entry.isFile() && entry.name.endsWith('.md')) result.push(file);
-    }
-    return result;
+async function markdownFiles(dir, recursive = false) {
+  let entries;
+  try { entries = await fs.readdir(dir, { withFileTypes: true }); }
+  catch (error) { if (error.code === 'ENOENT' || error.code === 'ENOTDIR') return []; throw error; }
+  const result = [];
+  for (const entry of entries.sort((a, b) => a.name.localeCompare(b.name))) {
+    const file = path.join(dir, entry.name);
+    if (recursive && entry.isDirectory()) result.push(...await markdownFiles(file, true));
+    else if (entry.isFile() && entry.name.endsWith('.md')) result.push(file);
   }
+  return result;
+}
+
+async function readRuleDirectory(root, scope, readRule, includeRootRules = true) {
+  if (includeRootRules) {
+    for (const name of ['CLAUDE.md', 'AGENTS.md', 'CLAUDE.local.md']) {
+      await readRule(path.join(root, name), root);
+    }
+  }
+  await readRule(path.join(root, '.claude', 'CLAUDE.md'), scope);
+  for (const file of await markdownFiles(path.join(root, '.claude', 'rules'), true)) await readRule(file, scope);
+}
+
+export async function loadDirectoryRules(dir, { homeDir = os.homedir() } = {}) {
+  const notices = [];
+  const { rules, readRule } = ruleReader(homeDir, notices, snapshotReader(notices));
+  await readRuleDirectory(dir, dir, readRule);
+  return { rules, notices };
+}
+
+export async function loadProjectSnapshot(cwd, { homeDir = os.homedir(), rulesOnly = false } = {}) {
+  const realCwd = await directory(cwd);
+  const notices = [];
+  const skills = [];
+  const commands = [];
+  const agents = [];
+  const rawPermissions = { allow: [], ask: [], deny: [] };
+  let defaultMode;
+  const readOptionalText = snapshotReader(notices);
+  const { rules, readRule } = ruleReader(homeDir, notices, readOptionalText);
 
   async function catalog(file, kind, target) {
     const text = await readOptionalText(file);
@@ -181,16 +227,17 @@ export async function loadProjectSnapshot(cwd, { homeDir = os.homedir() } = {}) 
     target.push({ name, path: file, ...attributes });
   }
 
-  const home = path.resolve(homeDir);
+  const home = await fs.realpath(homeDir).catch(error => {
+    if (['ENOENT', 'ENOTDIR'].includes(error.code)) return path.resolve(homeDir);
+    throw error;
+  });
   const dirs = ancestors(realCwd);
   const roots = [...new Set([home, ...dirs])];
   for (const root of roots) {
+    const isProjectDir = dirs.includes(root);
+    await readRuleDirectory(root, root === home ? realCwd : root, readRule, isProjectDir);
+    if (rulesOnly) continue;
     const claude = path.join(root, '.claude');
-    if (root !== home || dirs.includes(root)) {
-      for (const name of ['CLAUDE.md', 'AGENTS.md', 'CLAUDE.local.md']) await readRule(path.join(root, name));
-    }
-    await readRule(path.join(claude, 'CLAUDE.md'));
-    for (const file of await markdownFiles(path.join(claude, 'rules'), true)) await readRule(file);
     let skillDirs = [];
     try { skillDirs = await fs.readdir(path.join(claude, 'skills'), { withFileTypes: true }); }
     catch (error) { if (error.code !== 'ENOENT' && error.code !== 'ENOTDIR') throw error; }
@@ -209,6 +256,7 @@ export async function loadProjectSnapshot(cwd, { homeDir = os.homedir() } = {}) 
       let settings;
       try { settings = JSON.parse(text.replace(/^\uFEFF/, '')); }
       catch { notices.push(`Skipped invalid JSON settings: ${file}`); continue; }
+      if (typeof settings?.permissions?.defaultMode === 'string') defaultMode = settings.permissions.defaultMode;
       for (const category of categories) {
         if (Array.isArray(settings?.permissions?.[category])) rawPermissions[category].push(...settings.permissions[category]);
       }
@@ -217,5 +265,5 @@ export async function loadProjectSnapshot(cwd, { homeDir = os.homedir() } = {}) 
 
   const migrated = migratePermissions(rawPermissions);
   notices.push(...migrated.notices);
-  return { rules, skills, commands, agents, notices, forwardedSettings: { permissions: migrated.permissions } };
+  return { rules, skills, commands, agents, notices, rawPermissions, defaultMode, forwardedSettings: { permissions: migrated.permissions } };
 }

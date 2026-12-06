@@ -1,5 +1,17 @@
 # 架构与数据流
 
+> **渐进式深度设计文档**：如需系统阅读 v2 分布式双层架构、官方单机与本方案的全程数据流对照、8 大功能板块效果判断及未来专属前端/CLI 扩展蓝图，请参阅 [架构设计与对照文档体系（L0–L3）](design/README.md)。
+
+## v2 数据流
+
+Windows 上的 `claude-vps.exe` 启动 `src/t3/bridge.mjs`，通过 SSH 与 VPS 的 `relay.mjs` 交换帧。Relay 启动官方 Claude Code CLI，转发 stream-json 及媒体和 transcript 请求。可选的 SSH 复用为不同会话提供独立通道。
+
+工作区操作由 Windows 进程执行。`src/core/project.mjs` 负责项目身份，`workspace.mjs` 提供读写、搜索和媒体工具，`persistent-runner.mjs` 持久记录后台任务及日志。`permissions.mjs` 在工具派发时应用本机规则。T3 入口由 `src/t3/adapter.mjs` 转换工具卡片和审批信息。
+
+ACP 包装器使用同一个 Windows 启动器。`acp/session-mirror.mjs` 从 VPS 上匹配的项目读取会话，镜像保存在本机桥接数据目录。上传分叉时保留目标项目绑定。
+
+## v1 架构记录
+
 项目的核心设计原则是 **身份与网络出口归 VPS，项目与扩展生态归 Windows**：官方 Claude Code 进程和账号登录态固定运行在 Linux VPS，模型产生的项目操作、本机 MCP 请求与权限审批沿着加密 SSH 通道回到 Windows 本地执行；T3 Code 原生入口与 ACP v1 入口共用同一套共享 Shim、VPS Claude CLI relay 与 Windows 工作区执行底座。
 
 ---

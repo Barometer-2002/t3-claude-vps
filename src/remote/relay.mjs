@@ -1,6 +1,6 @@
 import { execFile, spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { realpathSync } from 'node:fs';
+import { constants as fsFlags, realpathSync } from 'node:fs';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -28,10 +28,37 @@ export const MAX_MEDIA_BYTES = 5 * 1024 * 1024;
 export const MAX_PROJECT_MEDIA_BYTES = 200 * 1024 * 1024;
 const mediaExtensions = new Set(['.png', '.jpg', '.jpeg', '.webp', '.gif', '.pdf']);
 const nativeTools = [
-  'Read', 'AskUserQuestion', 'WebSearch', 'WebFetch', 'TodoWrite', 'TaskCreate',
+  'AskUserQuestion', 'WebSearch', 'WebFetch', 'TodoWrite', 'TaskCreate',
   'TaskUpdate', 'TaskList', 'TaskGet', 'ExitPlanMode', 'EnterPlanMode', 'ToolSearch', 'Agent',
 ].join(',');
-const readRules = ['read', 'list', 'search', 'job', 'media'].map(name => `mcp__windows-workspace__${name}`);
+const readRules = ['read', 'list', 'search', 'batch', 'job', 'jobs', 'media'].map(name => `mcp__windows-workspace__${name}`);
+const batchSubTools = ['read', 'list', 'search'].map(name => `mcp__windows-workspace__${name}`);
+const batchRule = 'mcp__windows-workspace__batch';
+
+function workspaceRuleMatcher(rules) {
+  const patterns = rules.filter(rule => typeof rule === 'string').map(rule => {
+    const name = rule.split('(', 1)[0].trim().replace(/^mcp__windows_workspace(?=__|$)/, 'mcp__windows-workspace');
+    const glob = name === 'mcp__windows-workspace' ? name + '__*' : name;
+    return new RegExp('^' + glob.split('*')
+      .map(part => part.replace(/[\\^$.*+?()[\]{}|]/g, '\\$&')).join('.*') + '$');
+  });
+  return name => patterns.some(pattern => pattern.test(name));
+}
+
+function effectiveReadRules({ ask, deny }) {
+  const restricted = workspaceRuleMatcher([...ask, ...deny]);
+  const restrictedBatchItem = batchSubTools.some(restricted);
+  return readRules.filter(name => !restricted(name)
+    && !(name === batchRule && restrictedBatchItem));
+}
+
+function addWorkspaceReadRules(permissions) {
+  const asks = workspaceRuleMatcher(permissions.ask);
+  // An explicit allow rule can also cover batch. Carry an item's ask to the
+  // outer call so Claude requests approval before the batch reaches Windows.
+  if (batchSubTools.some(asks) && !permissions.ask.includes(batchRule)) permissions.ask.push(batchRule);
+  permissions.allow = [...new Set([...permissions.allow, ...effectiveReadRules(permissions)])];
+}
 const lockedFlags = new Set([
   '--print', '-p', '--verbose', '--input-format', '--output-format',
   '--include-partial-messages', '--permission-prompt-tool', '--setting-sources',
@@ -40,10 +67,47 @@ const lockedFlags = new Set([
 ]);
 const protocolCodes = new Set(Object.values(ErrorCode));
 const execFileAsync = promisify(execFile);
-const defaultWorkspaceRoot = () => path.join(os.homedir(), 'claude-vps-workspaces');
+export const defaultWorkspaceRoot = () => path.join(os.homedir(), 'claude-vps-workspaces');
 
 function failure(code, message) {
   return Object.assign(new Error(message), { code });
+}
+
+export const RELAY_CAPABILITIES = ['transcript_read', 'direct_media'];
+export const MAX_TRANSCRIPT_CHUNK = 4 * 1024 * 1024;
+
+// Hooks run on Windows but Claude Code writes transcripts here. Serve byte ranges of a
+// transcript under the Claude config projects tree so the bridge can mirror it for them.
+export async function readTranscriptChunk(requested, offset = 0, { env = process.env, fileId } = {}) {
+  if (typeof requested !== 'string' || !requested.endsWith('.jsonl') || requested.includes('\0')) {
+    throw failure(ErrorCode.INVALID_ARGUMENT, 'Transcript path must be a .jsonl file.');
+  }
+  if (!Number.isSafeInteger(offset) || offset < 0) throw failure(ErrorCode.INVALID_ARGUMENT, 'Invalid transcript offset.');
+  const configDir = env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), '.claude');
+  let root, file;
+  try {
+    root = await fs.realpath(path.join(configDir, 'projects'));
+    file = await fs.realpath(requested);
+  } catch (error) {
+    if (error.code === 'ENOENT') throw failure(ErrorCode.NOT_FOUND, 'Transcript not found.');
+    throw error;
+  }
+  const relative = path.relative(root, file);
+  if (!relative || relative === '..' || relative.startsWith('..' + path.sep) || path.isAbsolute(relative) || !file.endsWith('.jsonl')) {
+    throw failure(ErrorCode.INVALID_ARGUMENT, 'Transcript is outside the Claude projects directory.');
+  }
+  const handle = await fs.open(file, fsFlags.O_RDONLY | (fsFlags.O_NOFOLLOW ?? 0) | (fsFlags.O_NONBLOCK ?? 0));
+  try {
+    const stat = await handle.stat();
+    if (!stat.isFile()) throw failure(ErrorCode.INVALID_ARGUMENT, 'Transcript must be a regular file.');
+    const { size } = stat;
+    const identity = `${stat.dev}:${stat.ino}:${stat.birthtimeMs}`;
+    const start = offset > size || (fileId !== undefined && fileId !== identity) ? 0 : offset;
+    const length = Math.min(size - start, MAX_TRANSCRIPT_CHUNK);
+    const buffer = Buffer.alloc(length);
+    const { bytesRead } = length ? await handle.read(buffer, 0, length, start) : { bytesRead: 0 };
+    return { relative: relative.split(path.sep).join('/'), size, offset: start, fileId: identity, base64: buffer.subarray(0, bytesRead).toString('base64') };
+  } finally { await handle.close(); }
 }
 
 export function parseClaudeVersion(text) {
@@ -86,7 +150,7 @@ export async function checkClaudeVersion(claudeBin, {
   return version;
 }
 
-async function publishFile(file, contents) {
+export async function publishFile(file, contents) {
   const temporary = path.join(path.dirname(file), `.pending-${randomUUID()}`);
   try {
     await fs.writeFile(temporary, contents, { flag: 'wx', mode: 0o600 });
@@ -131,6 +195,7 @@ export async function prepareProjectDir(workspaceRoot, { machineId, projectId, l
   // Reuse an existing v1 or v2 project directory if its binding matches so --resume keeps history.
   for (const candidate of candidates) {
     const directory = path.join(root, candidate);
+    if (!(await lstatIfPresent(directory))?.isDirectory()) continue;
     const binding = path.join(directory, '.windows-project.json');
     if (!(await lstatIfPresent(binding))?.isFile()) continue;
     try {
@@ -141,12 +206,15 @@ export async function prepareProjectDir(workspaceRoot, { machineId, projectId, l
 
   for (const candidate of candidates) {
     const directory = path.join(root, candidate);
-    await fs.mkdir(directory, { recursive: true, mode: 0o700 });
+    try { await fs.mkdir(directory, { mode: 0o700 }); }
+    catch (error) { if (error.code !== 'EEXIST') throw error; }
+    if (!(await lstatIfPresent(directory))?.isDirectory()) continue;
     const binding = path.join(directory, '.windows-project.json');
     if (!await lstatIfPresent(binding)) {
       try { await publishFile(binding, JSON.stringify(expected, null, 2) + '\n'); }
       catch (error) { if (error.code !== 'EEXIST') throw error; }
     }
+    if (!(await lstatIfPresent(binding))?.isFile()) continue;
     try {
       const saved = JSON.parse(await fs.readFile(binding, 'utf8'));
       if (bindingMatches(saved, expected)) return directory;
@@ -168,7 +236,7 @@ function callerArgs(args) {
 export function buildClaudeSpawnSpec(start, {
   claudeBin = 'claude', claudePrefixArgs = [], env = process.env, projectDir, sessionDir,
 } = {}) {
-  const { probeOnly, cliArgs = [], appendSystemPrompt, bridgePrompt } = start;
+  const { probeOnly, directMedia, cliArgs = [], appendSystemPrompt, bridgePrompt } = start;
   const forwarded = start.permissions ?? start.forwardedSettings?.permissions ?? {};
   const permissions = {};
   for (const category of ['allow', 'ask', 'deny']) {
@@ -178,17 +246,24 @@ export function buildClaudeSpawnSpec(start, {
     }
     permissions[category] = [...new Set(rules)];
   }
-  permissions.allow = [...new Set([...permissions.allow, ...readRules])];
+  addWorkspaceReadRules(permissions);
   const names = start.localMcpServerNames ?? start.mcpServerNames ?? [];
   if (!Array.isArray(names) || names.some(name => typeof name !== 'string' || !/^[\w.-]+$/.test(name))) {
     throw failure(ErrorCode.INVALID_ARGUMENT, 'Invalid MCP server name.');
   }
+  const loading = start.mcpAlwaysLoad ?? {};
+  if (typeof loading !== 'object' || Array.isArray(loading)
+      || Object.entries(loading).some(([name, value]) => !names.includes(name) || typeof value !== 'boolean')) {
+    throw failure(ErrorCode.INVALID_ARGUMENT, 'MCP alwaysLoad settings must be booleans for registered servers.');
+  }
   const mcpServers = Object.fromEntries((probeOnly === true ? [] : ['windows-workspace', ...names])
-    .map(name => [name, { type: 'sdk', name }]));
+    .map(name => [name, { type: 'sdk', name, ...(Object.hasOwn(loading, name) && { alwaysLoad: loading[name] }) }]));
+  // Older launchers still use native Read for PDFs and images they stage on the VPS.
+  const tools = directMedia === true ? nativeTools : 'Read,' + nativeTools;
   const args = [
     ...claudePrefixArgs, '--print', '--verbose', '--input-format', 'stream-json',
     '--output-format', 'stream-json', '--include-partial-messages', '--permission-prompt-tool', 'stdio',
-    '--setting-sources', 'user', '--strict-mcp-config', '--tools', probeOnly === true ? '' : nativeTools,
+    '--setting-sources', 'user', '--strict-mcp-config', '--tools', probeOnly === true ? '' : tools,
   ];
   const files = new Map();
   const settings = path.join(sessionDir, 'settings.json');
@@ -215,7 +290,7 @@ export function buildClaudeSpawnSpec(start, {
     command: claudeBin, args, files,
     options: {
       cwd: projectDir, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true,
-      env: { ...env, ENABLE_TOOL_SEARCH: 'false' },
+      env: { ...env },
     },
   };
 }
@@ -236,6 +311,7 @@ export async function stageProjectMedia(projectDir, { sha256, ext, base64 }, {
       || createHash('sha256').update(bytes).digest('hex') !== sha256) {
     throw failure(ErrorCode.INVALID_ARGUMENT, 'Media data does not match its encoding, hash or size limit.');
   }
+  if (bytes.length > maxProjectBytes) throw failure(ErrorCode.INVALID_ARGUMENT, 'Media file exceeds the project cache size.');
   const directory = path.join(projectDir, '.bridge-media');
   await fs.mkdir(directory, { recursive: true, mode: 0o700 });
   const remotePath = path.join(directory, sha256 + ext);
@@ -243,14 +319,20 @@ export async function stageProjectMedia(projectDir, { sha256, ext, base64 }, {
   if (existing?.isFile() && existing.size === bytes.length) {
     return { remotePath, sha256, reused: true };
   }
-  let total = 0;
+  // The cache only holds copies of Windows files, so the oldest ones make room for new media.
+  const cached = [];
   for (const entry of await fs.readdir(directory, { withFileTypes: true })) {
-    if (entry.isFile() && !entry.name.startsWith('.pending-')) {
-      total += (await fs.stat(path.join(directory, entry.name)).catch(() => ({ size: 0 }))).size;
+    if (entry.isFile() && /^[a-f0-9]{64}\.(?:png|jpg|jpeg|webp|gif|pdf)$/.test(entry.name)) {
+      const file = path.join(directory, entry.name);
+      const stat = await fs.stat(file).catch(() => null);
+      if (stat) cached.push({ file, size: stat.size, mtimeMs: stat.mtimeMs });
     }
   }
-  if (total + bytes.length > maxProjectBytes) {
-    throw failure(ErrorCode.INVALID_ARGUMENT, 'Project media storage limit exceeded.');
+  let total = cached.reduce((sum, item) => sum + item.size, 0);
+  for (const item of cached.sort((a, b) => a.mtimeMs - b.mtimeMs)) {
+    if (total + bytes.length <= maxProjectBytes) break;
+    await fs.rm(item.file, { force: true });
+    total -= item.size;
   }
   try {
     await publishFile(remotePath, bytes);
@@ -268,6 +350,7 @@ export async function runRelay({
   tempRoot = os.tmpdir(), spawnImpl = spawn, signal, shutdownGraceMs = 500,
 } = {}) {
   let child, childClosed, sessionDir, projectDir, stopping = false, accepting = true;
+  const hookTranscripts = new Set();
   let pending = Promise.resolve();
   let queuedFrames = 0;
   let fatalError;
@@ -302,7 +385,7 @@ export async function runRelay({
   try {
     const cliVersion = await checkClaudeVersion(claudeBin, { claudePrefixArgs, env, signal });
     if (stopping || signal?.aborted) return;
-    send(createHandshakeFrame({ role: 'remote', version: PROTOCOL_VERSION, cliVersion }));
+    send(createHandshakeFrame({ role: 'remote', version: PROTOCOL_VERSION, cliVersion, capabilities: RELAY_CAPABILITIES }));
     if (fatalError || stopping) return;
     input.once('close', inputClosed);
     readFrames(input, frame => {
@@ -361,7 +444,19 @@ export async function runRelay({
         childClosed = new Promise(resolve => child.once('close', (code, signal) => { resolve({ code, signal }); requestStop(); }));
         child.on('error', fail);
         child.stdin.on('error', error => { if (error.code !== 'EPIPE' && !stopping) fail(error); });
-        createInterface({ input: child.stdout, crlfDelay: Infinity }).on('line', line => send({ type: 'claude_out', line }));
+        createInterface({ input: child.stdout, crlfDelay: Infinity }).on('line', line => {
+          if (line.includes('"hook_callback"')) {
+            let message;
+            try { message = JSON.parse(line); } catch { /* Unstructured CLI output is passed through. */ }
+            if (message?.type === 'control_request' && message.request?.subtype === 'hook_callback') {
+              for (const key of ['transcript_path', 'agent_transcript_path']) {
+                const file = message.request.input?.[key];
+                if (typeof file === 'string') hookTranscripts.add(file);
+              }
+            }
+          }
+          send({ type: 'claude_out', line });
+        });
         child.stderr.setEncoding('utf8').on('data', text => send({ type: 'claude_err', text }));
         return;
       }
@@ -381,20 +476,136 @@ export async function runRelay({
           send({ type: 'media_staged', id: frame.id, ...staged });
         } catch (error) { report(error, frame.id); }
         return;
+      case 'transcript_read':
+        try {
+          if (!hookTranscripts.has(frame.path)) throw failure(ErrorCode.INVALID_ARGUMENT, 'Transcript was not referenced by a hook in this session.');
+          const chunk = await readTranscriptChunk(frame.path, frame.offset ?? 0, { env, fileId: frame.fileId });
+          send({ type: 'transcript_chunk', id: frame.id, ...chunk });
+        }
+        catch (error) { report(error, frame.id); }
+        return;
       case 'stop': requestStop(); return;
       default: throw failure(ErrorCode.INVALID_FRAME, 'Unknown relay frame.');
     }
   }
 }
 
+const MAX_PREPARE_BYTES = 4 * 1024 * 1024;
+const STALE_INTERACTIVE_MS = 24 * 60 * 60 * 1000;
+
+function isPidAlive(pid) {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return error.code === 'EPERM';
+  }
+}
+
+async function pruneStaleInteractiveDirs(tempRoot, now = Date.now()) {
+  try {
+    for (const entry of await fs.readdir(tempRoot, { withFileTypes: true })) {
+      if (!entry.isDirectory() || !entry.name.startsWith('claude-vps-chat-')) continue;
+      const full = path.join(tempRoot, entry.name);
+      const stat = await fs.lstat(full).catch(() => null);
+      if (stat && !stat.isSymbolicLink() && now - stat.mtimeMs > STALE_INTERACTIVE_MS) {
+        const pidFile = path.join(full, 'shell.pid');
+        const pidStat = await fs.lstat(pidFile).catch(() => null);
+        if (pidStat?.isFile() && pidStat.size <= 32) {
+          const text = (await fs.readFile(pidFile, 'utf8').catch(() => '')).trim();
+          const pid = /^\d+$/.test(text) ? Number(text) : 0;
+          if (Number.isSafeInteger(pid) && pid > 0 && isPidAlive(pid)) continue;
+        }
+        await fs.rm(full, { recursive: true, force: true }).catch(() => {});
+      }
+    }
+  } catch { /* Best-effort stale temp pruning. */ }
+}
+
+export async function prepareInteractiveSession(payload, {
+  workspaceRoot = defaultWorkspaceRoot(), tempRoot = os.tmpdir(), now = Date.now(),
+} = {}) {
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+    throw failure(ErrorCode.INVALID_ARGUMENT, 'Interactive prepare payload must be a JSON object.');
+  }
+  const projectDir = await prepareProjectDir(workspaceRoot, payload);
+  await fs.mkdir(tempRoot, { recursive: true, mode: 0o700 });
+  await pruneStaleInteractiveDirs(tempRoot, now);
+  const sessionDir = await fs.mkdtemp(path.join(tempRoot, 'claude-vps-chat-'));
+  try {
+    await fs.chmod(sessionDir, 0o700);
+    const mcpFile = path.join(sessionDir, 'mcp.json');
+    const settingsFile = path.join(sessionDir, 'settings.json');
+    const promptFile = path.join(sessionDir, 'prompt.md');
+    const allow = Array.isArray(payload.permissions?.allow) ? payload.permissions.allow : [];
+    const ask = Array.isArray(payload.permissions?.ask) ? payload.permissions.ask : [];
+    const deny = Array.isArray(payload.permissions?.deny) ? payload.permissions.deny : [];
+    const includeReadRules = payload.includeWorkspaceReadRules !== false;
+    const settings = {
+      permissions: {
+        allow: [...new Set(allow)],
+        ask: [...new Set(ask)],
+        deny: [...new Set(deny)],
+      },
+    };
+    if (includeReadRules) addWorkspaceReadRules(settings.permissions);
+    const mcpConfig = payload.mcpConfig && typeof payload.mcpConfig === 'object' && !Array.isArray(payload.mcpConfig)
+      ? payload.mcpConfig
+      : { mcpServers: {} };
+    const prompt = typeof payload.appendSystemPrompt === 'string' ? payload.appendSystemPrompt : '';
+    await fs.writeFile(mcpFile, JSON.stringify(mcpConfig), { mode: 0o600 });
+    await fs.writeFile(settingsFile, JSON.stringify(settings), { mode: 0o600 });
+    await fs.writeFile(promptFile, prompt, { mode: 0o600 });
+    return {
+      ok: true,
+      projectDir,
+      sessionDir,
+      mcpFile,
+      settingsFile,
+      promptFile,
+      nativeTools,
+    };
+  } catch (error) {
+    await fs.rm(sessionDir, { recursive: true, force: true }).catch(() => {});
+    throw error;
+  }
+}
+
+async function readStdinJson(stream, maxBytes = MAX_PREPARE_BYTES) {
+  const chunks = [];
+  let total = 0;
+  for await (const chunk of stream) {
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    total += buf.length;
+    if (total > maxBytes) throw failure(ErrorCode.FRAME_TOO_LARGE, 'Interactive payload exceeds limit.');
+    chunks.push(buf);
+  }
+  try {
+    return JSON.parse(Buffer.concat(chunks, total).toString('utf8'));
+  } catch {
+    throw failure(ErrorCode.INVALID_ARGUMENT, 'Invalid interactive prepare JSON.');
+  }
+}
+
 async function main() {
   const { values } = parseArgs({
-    options: { health: { type: 'boolean' }, 'workspace-root': { type: 'string' }, 'claude-bin': { type: 'string' } },
+    options: {
+      health: { type: 'boolean' },
+      'prepare-interactive': { type: 'boolean' },
+      'workspace-root': { type: 'string' },
+      'claude-bin': { type: 'string' },
+    },
   });
   const claudeBin = values['claude-bin'] ?? process.env.CLAUDE_VPS_CLAUDE_BIN ?? 'claude';
   if (values.health) {
     const cliVersion = await checkClaudeVersion(claudeBin);
     process.stdout.write(JSON.stringify({ ok: true, version: PROTOCOL_VERSION, cliVersion }) + '\n');
+    return;
+  }
+  if (values['prepare-interactive']) {
+    const payload = await readStdinJson(process.stdin);
+    const prepared = await prepareInteractiveSession(payload, { workspaceRoot: values['workspace-root'] });
+    process.stdout.write(JSON.stringify(prepared) + '\n');
     return;
   }
   const controller = new AbortController();

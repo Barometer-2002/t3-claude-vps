@@ -9,7 +9,7 @@
 ## 验证与维护
 
 - 开发时先跑定向测试，例如 `node --test --test-name-pattern=... tests/<file>.test.mjs`。代码改动收敛后运行全量隔离测试。
-- 每次发布前运行 `python scripts/check.py`、`python scripts/check-public.py --staged`，并审阅暂存差异。检查方式详见 [贡献指南](CONTRIBUTING.md)。
+- 每次发布前运行 `node scripts/check.mjs`、`node scripts/check-public.mjs --staged`，并审阅暂存差异。检查方式详见 [贡献指南](CONTRIBUTING.md)。
 - 分别记录源码、隔离测试、已安装运行环境和客户端验收。宿主或 Claude 配置的兼容范围以实际证据为准。
 - 基础桥接独立于可选 MCP。工具接入模块负责自身权限、生命周期和失败后的状态。
 - Windows 通过 SSH 执行 VPS 维护脚本时，使用单引号 here-string，经标准输入传给 `ssh <host> "tr -d '\r' | bash -s"`。远端去除 PowerShell 管道添加的 CR，避免在一条命令里堆嵌套引号。

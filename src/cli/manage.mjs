@@ -6,18 +6,23 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { isDeepStrictEqual, parseArgs, promisify } from 'node:util';
-import { openSshSession, runSshOneShot } from '../core/ssh.mjs';
+import { loadBridgeConfig } from '../core/config.mjs';
+import { normalizeSshRoutes, remotePath, runSshInput, runSshOneShot } from '../core/ssh.mjs';
+import { isSshMuxEnabled, muxStatus } from '../core/ssh-mux.mjs';
+import { PROTOCOL_VERSION } from '../shared/wire.mjs';
 
 const exec = promisify(execFile);
 const sourceRoot = fileURLToPath(new URL('../../', import.meta.url));
 const instanceId = 'claude-vps';
 const entry = 'src/t3/bridge.mjs';
 const executable = 'claude-vps.exe';
+const acpExecutable = 'claude-vps-acp.exe';
+const acpEntry = 'claude-vps-acp.mjs';
+const acpFiles = [acpEntry, 'session-mirror.mjs', 'workspace-presenter.mjs', 'package.json', 'package-lock.json'];
 const releasePattern = /^v2-[0-9a-f-]{36}$/;
 const json = value => JSON.stringify(value, null, 2) + '\n';
 const hash = bytes => bytes === undefined ? null : createHash('sha256').update(bytes).digest('hex');
 const object = value => value && typeof value === 'object' && !Array.isArray(value);
-const shellQuote = value => "'" + value.replaceAll("'", "'\\''") + "'";
 
 function paths({ homeDir = process.env.USERPROFILE || os.homedir(), installDir,
   t3Home = path.join(homeDir, '.t3'), settingsPath = path.join(t3Home, 'userdata', 'settings.json'),
@@ -118,8 +123,13 @@ export async function configureBridge(input, options = {}) {
     }
     const remoteWorkspaceRoot = input.remoteWorkspaceRoot ?? old.remoteWorkspaceRoot
       ?? (legacy && (legacy.remoteWorkspaceRoot ?? legacy.workspaceRoot ?? '~/windows-local-work'));
+    const sshHost = input.sshHost ?? old.sshHost ?? legacy?.sshHost;
+    const sshRoutes = normalizeSshRoutes(input.sshRoutes ?? old.sshRoutes ?? legacy?.sshRoutes, sshHost);
+    const sshPath = input.sshPath ?? old.sshPath ?? legacy?.sshPath ?? legacy?.sshExecutable;
+    const sshMux = input.sshMux ?? old.sshMux ?? legacy?.sshMux;
     const config = validateConfig({
-      sshHost: input.sshHost ?? old.sshHost ?? legacy?.sshHost,
+      sshHost, ...(sshRoutes === undefined ? {} : { sshRoutes }), ...(sshPath === undefined ? {} : { sshPath }),
+      ...(sshMux === undefined ? {} : { sshMux }),
       remoteRoot: input.remoteRoot ?? old.remoteRoot ?? '~/.claude-vps/v2',
       remoteNode: input.remoteNode ?? old.remoteNode ?? legacy?.remoteNode ?? legacy?.remoteNodeExecutable ?? 'node',
       remoteClaude: input.remoteClaude ?? old.remoteClaude ?? legacy?.remoteClaude ?? legacy?.remoteClaudeExecutable ?? 'claude',
@@ -257,61 +267,69 @@ export async function installLocal(options = {}) {
   const version = `v2-${randomUUID()}`;
   const staging = await fs.mkdtemp(path.join(layout.releases, '.stage-'));
   const releaseDir = path.join(layout.releases, version);
+  const acpDir = path.join(staging, 'acp');
   try {
-    const files = ['package.json', 'src/shared/wire.mjs', 'src/cli/manage.mjs'];
-    for (const directory of ['src/core', 'src/t3']) {
+    const files = ['package.json', 'src/shared/wire.mjs', 'src/shared/mux-streams.mjs'];
+    for (const directory of ['src/cli', 'src/core', 'src/t3']) {
       for (const file of await fs.readdir(path.join(repoRoot, directory), { withFileTypes: true })) {
         if (file.isFile() && file.name.endsWith('.mjs')) files.push(`${directory}/${file.name}`);
       }
     }
+    if (options.withAcp) files.push(...acpFiles.map(file => `acp/${file}`));
     for (const file of files) {
       const destination = path.join(staging, file);
       await fs.mkdir(path.dirname(destination), { recursive: true });
       await fs.copyFile(path.join(repoRoot, file), destination);
     }
     await (options.buildLauncher ?? buildLauncher)(staging, { ...options, repoRoot });
+    if (options.withAcp) {
+      await (options.installAcpDependencies ?? installAcpDependencies)(acpDir);
+      const acpBinary = path.join(acpDir, acpExecutable);
+      await fs.copyFile(path.join(staging, executable), acpBinary);
+      await fs.copyFile(path.join(staging, 'node-path.txt'), path.join(acpDir, 'node-path.txt'));
+      await fs.writeFile(path.join(acpDir, 'entry.txt'), acpEntry + '\n');
+      const probe = await exec(acpBinary, ['--self-test'], { timeout: 30000, windowsHide: true });
+      if (JSON.parse(probe.stdout).ok !== true) throw new Error('ACP launcher self-test failed');
+    }
     await fs.rename(staging, releaseDir);
-    const installed = { version, releaseDir, binaryPath: path.join(releaseDir, executable) };
+    const installed = { version, releaseDir, binaryPath: path.join(releaseDir, executable),
+      ...(options.withAcp && { acpPath: path.join(releaseDir, 'acp', acpExecutable) }) };
     if (options.activate !== false) await atomicWrite(layout.active, json(installed));
     return installed;
   } finally { await fs.rm(staging, { recursive: true, force: true }); }
 }
 
-function remotePath(value) {
-  return value === '~' ? '"$HOME"' : value.startsWith('~/') ? '"$HOME"/' + shellQuote(value.slice(2)) : shellQuote(value);
+async function installAcpDependencies(acpDir) {
+  const npm = process.env.npm_execpath ?? path.join(path.dirname(process.execPath), 'node_modules', 'npm', 'bin', 'npm-cli.js');
+  if (!await fs.access(npm).then(() => true, () => false)) throw new Error('npm is required for --with-acp');
+  await exec(process.execPath, [npm, 'ci', '--omit=dev', '--ignore-scripts', '--no-audit', '--no-fund'], {
+    cwd: acpDir, timeout: 180000, windowsHide: true,
+  });
 }
 
 function healthCommand(config, relay) {
   return `${remotePath(config.remoteNode)} ${relay} --health --claude-bin ${remotePath(config.remoteClaude)}`;
 }
 
-async function uploadScript(config, script) {
-  const signal = AbortSignal.timeout(30000);
-  const session = await openSshSession(config, 'bash -s', { signal, readyCheck: () => true });
-  let stdout = '';
-  session.stdout.on('data', chunk => { stdout = (stdout + chunk.toString()).slice(0, 65536); });
-  session.stdin.on('error', () => session.kill());
-  session.stdin.end(script);
-  return { ...await session.closed, stdout, route: session.route };
-}
-
 export async function deployRemote(input, options = {}) {
   const config = validateConfig({ remoteNode: 'node', remoteClaude: 'claude', ...input });
   const repoRoot = options.repoRoot ?? sourceRoot;
-  const [wire, relay, versioning] = await Promise.all([
-    fs.readFile(path.join(repoRoot, 'src/shared/wire.mjs')),
-    fs.readFile(path.join(repoRoot, 'src/remote/relay.mjs')),
+  const shared = ['wire.mjs', 'mux-streams.mjs'];
+  const files = [...shared, 'relay.mjs', 'acp-session-mirror.mjs', 'ssh-mux-server.mjs'];
+  const [assets, versioning] = await Promise.all([
+    Promise.all(files.map(name => fs.readFile(path.join(repoRoot, shared.includes(name) ? 'src/shared' : 'src/remote', name)))),
     import(pathToFileURL(path.join(repoRoot, 'src/remote/relay.mjs')).href),
   ]);
   const version = `v2-${randomUUID()}`;
   const setPaths = `root=${remotePath(config.remoteRoot)}\nrelease="$root/releases/${version}"\n`;
-  const cleanup = 'rm -f -- "$release/wire.mjs" "$release/relay.mjs"; rmdir -- "$release"';
-  const transfer = [ ['wire.mjs', wire], ['relay.mjs', relay] ].map(([name, bytes]) =>
+  const cleanup = `rm -f -- ${files.map(name => `"$release/${name}"`).join(' ')}; rmdir -- "$release"`;
+  const transfer = files.map((name, index) => [name, assets[index]]).map(([name, bytes]) =>
     `base64 -d > "$release/${name}" <<'RELEASE_DATA'\n${bytes.toString('base64').match(/.{1,76}/g)?.join('\n') ?? ''}\nRELEASE_DATA`).join('\n');
   const script = `set -eu\numask 077\n${setPaths}mkdir -p -- "$root/releases"\nmkdir -- "$release"\ntrap '${cleanup}' EXIT\n${transfer}\n${healthCommand(config, '"$release/relay.mjs"')}\ntrap - EXIT\n`;
   const oneShot = options.runSshOneShot ?? runSshOneShot;
   let staged;
-  try { staged = await (options.uploadScript ?? uploadScript)(config, script); }
+  const uploadScript = options.uploadScript ?? ((target, text) => runSshInput(target, 'exec bash -s', text));
+  try { staged = await uploadScript(config, script); }
   catch (error) { throw new Error('Remote staging failed. The current symlink was left intact. Staging cleanup is unconfirmed.', { cause: error }); }
   const pinned = staged.route ? { ...config, sshRoutes: [staged.route] } : config;
   let health;
@@ -363,6 +381,90 @@ export async function getStatus(options = {}) {
   return status;
 }
 
+export async function diagnoseBridge(options = {}) {
+  const layout = paths(options);
+  const checks = {};
+  async function check(name, action) {
+    try {
+      const { status = 'pass', detail } = await action();
+      checks[name] = { status, detail };
+    } catch { checks[name] = { status: 'fail', detail: 'Check could not complete.' }; }
+  }
+  let config, active, successfulRoute;
+  await check('workspace', async () => {
+    const { runOfflineSelfTest } = await import('../t3/bridge.mjs');
+    const result = await runOfflineSelfTest();
+    return { status: result.ok ? 'pass' : 'fail', detail: result.checks };
+  });
+  await check('configuration', async () => {
+    if (await readOptional(layout.configPath) === undefined) return { status: 'fail', detail: 'Run manage configure.' };
+    config = await loadBridgeConfig({ configPath: layout.configPath, homeDir: path.dirname(layout.bridgeHome) });
+    return { detail: { routes: config.sshRoutes?.length || 1 } };
+  });
+  const probeLauncher = async (file, args) => {
+    const probe = await exec(file, args, { timeout: 30000, windowsHide: true });
+    return JSON.parse(probe.stdout).ok === true;
+  };
+  await check('launcher', async () => {
+    const installed = parse(await readOptional(layout.active));
+    if (!managedBinary(installed?.binaryPath, layout)) return { status: 'fail', detail: 'No active v2 launcher.' };
+    active = installed;
+    const ok = await probeLauncher(active.binaryPath, ['--self-test']);
+    return { status: ok ? 'pass' : 'fail', detail: 'Active Windows launcher self-test.' };
+  });
+  await check('t3Provider', async () => {
+    const { data } = await readSettings(layout.settingsPath);
+    const provider = data.providerInstances[instanceId];
+    if (active?.t3Registered === false || (!provider && active?.acpPath)) {
+      return { status: 'skipped', detail: 'T3 registration was skipped.' };
+    }
+    const pointsToActive = active && provider?.driver === 'claudeAgent'
+      && samePath(provider.config?.binaryPath, active.binaryPath);
+    return { status: pointsToActive ? 'pass' : 'fail', detail: pointsToActive
+      ? 'Provider points to the active release.' : 'Provider does not point to the active release.' };
+  });
+  await check('acp', async () => {
+    if (!active?.acpPath) return { status: 'skipped', detail: 'ACP is optional.' };
+    if (!samePath(active.acpPath, path.join(path.dirname(active.binaryPath), 'acp', acpExecutable))) {
+      return { status: 'fail', detail: 'ACP path is outside the active release.' };
+    }
+    const ok = await probeLauncher(active.acpPath, ['--self-test']);
+    return { status: ok ? 'pass' : 'fail', detail: 'ACP wrapper and pinned entry point.' };
+  });
+  await check('mux', async () => {
+    if (!config || !isSshMuxEnabled(config)) return { status: 'skipped', detail: 'SSH multiplexing is optional.' };
+    const result = await muxStatus({ config, timeoutMs: 1000 });
+    return { status: result.ok ? 'pass' : 'skipped', detail: result.ok
+      ? 'The local mux daemon responded.' : 'No mux daemon responded. A session can start it on demand.' };
+  });
+  if (options.live) {
+    const oneShot = options.runSshOneShot ?? runSshOneShot;
+    await check('remoteRelay', async () => {
+      if (!config) return { status: 'skipped', detail: 'Requires bridge configuration.' };
+      const relay = `${remotePath(config.remoteRoot)}/current/relay.mjs`;
+      const result = await oneShot(config, healthCommand(config, relay));
+      if (result?.code !== 0) return { status: 'fail', detail: 'SSH or relay health check failed.' };
+      const health = JSON.parse(result.stdout);
+      if (health?.ok !== true || health.version !== PROTOCOL_VERSION || !/^\d+\.\d+\.\d+(?:-[\w.-]+)?$/.test(health.cliVersion)) {
+        return { status: 'fail', detail: 'Relay health returned an incompatible protocol or CLI version.' };
+      }
+      successfulRoute = result.route;
+      return { detail: { protocolVersion: health.version, cliVersion: health.cliVersion } };
+    });
+    await check('remoteAuth', async () => {
+      if (checks.remoteRelay.status !== 'pass') return { status: 'skipped', detail: 'Requires a healthy remote relay.' };
+      const pinned = successfulRoute ? { ...config, sshRoutes: [successfulRoute] } : config;
+      const result = await oneShot(pinned, `exec ${remotePath(config.remoteClaude)} auth status --json`);
+      const loggedIn = JSON.parse(result?.stdout ?? '{}').loggedIn;
+      return { status: result?.code === 0 && loggedIn === true ? 'pass' : 'fail', detail: loggedIn === false
+        ? 'Claude Code reports a signed-out state.' : 'Claude Code authentication status probe.' };
+    });
+  } else {
+    checks.remoteRelay = checks.remoteAuth = { status: 'skipped', detail: 'Requires --live.' };
+  }
+  return { ok: Object.values(checks).every(result => result.status !== 'fail'), checks };
+}
+
 export async function uninstallBridge(options = {}) {
   const layout = paths(options);
   return withLock(path.join(layout.root, '.manage-lock'), async () => {
@@ -385,20 +487,20 @@ export async function uninstallBridge(options = {}) {
 }
 
 const commands = {
-  configure: { 'ssh-host': 'string', 'remote-root': 'string', 'remote-node': 'string', 'remote-claude': 'string' },
-  install: { 'skip-remote': 'boolean', 'skip-t3': 'boolean', 'confirm-takeover': 'boolean' },
-  status: { live: 'boolean' }, rollback: {}, uninstall: { 'remove-config': 'boolean' },
+  configure: { 'ssh-host': 'string', 'remote-root': 'string', 'remote-node': 'string', 'remote-claude': 'string', 'ssh-mux': 'boolean' },
+  install: { 'skip-remote': 'boolean', 'skip-t3': 'boolean', 'confirm-takeover': 'boolean', 'with-acp': 'boolean' },
+  status: { live: 'boolean' }, diagnose: { live: 'boolean' }, rollback: {}, uninstall: { 'remove-config': 'boolean' },
 };
 
 export async function runManageCli([command, ...args], options = {}) {
-  if (!Object.hasOwn(commands, command)) throw new Error('Usage: manage <configure|install|status|rollback|uninstall>');
+  if (!Object.hasOwn(commands, command)) throw new Error('Usage: manage <configure|install|status|diagnose|rollback|uninstall>');
   const { values } = parseArgs({ args, options: Object.fromEntries(Object.entries(commands[command])
     .map(([key, type]) => [key, { type }])) });
   switch (command) {
     case 'configure': {
       if (!values['ssh-host']) throw new Error('configure requires --ssh-host');
       const config = await configureBridge({ sshHost: values['ssh-host'], remoteRoot: values['remote-root'],
-        remoteNode: values['remote-node'], remoteClaude: values['remote-claude'] }, options);
+        remoteNode: values['remote-node'], remoteClaude: values['remote-claude'], sshMux: values['ssh-mux'] }, options);
       return { configured: true, configPath: paths(options).configPath, machineId: config.machineId };
     }
     case 'install': {
@@ -406,7 +508,7 @@ export async function runManageCli([command, ...args], options = {}) {
       return withLock(path.join(layout.root, '.manage-lock'), async () => {
         const config = parse(await readOptional(layout.configPath));
         if (!config) throw new Error('Run configure before install');
-        const local = await installLocal({ ...options, activate: false });
+        const local = await installLocal({ ...options, activate: false, withAcp: values['with-acp'] });
         let remote = null;
         try {
           if (!values['skip-remote']) remote = await deployRemote(config, options);
@@ -415,10 +517,10 @@ export async function runManageCli([command, ...args], options = {}) {
           throw error;
         }
         try {
-          await atomicWrite(layout.active, json(local));
           if (!values['skip-t3']) await registerT3Provider(local.binaryPath, {
             ...options, confirmTakeover: values['confirm-takeover'] ?? options.confirmTakeover,
           });
+          await atomicWrite(layout.active, json({ ...local, t3Registered: !values['skip-t3'] }));
         } catch (error) {
           if (remote) throw new Error(`Remote release ${remote.version} is active. Local activation or T3 registration failed. ${error.message}`, { cause: error });
           throw error;
@@ -427,6 +529,7 @@ export async function runManageCli([command, ...args], options = {}) {
       });
     }
     case 'status': return getStatus({ ...options, live: values.live });
+    case 'diagnose': return diagnoseBridge({ ...options, live: values.live });
     case 'rollback': return rollbackT3Provider(options);
     case 'uninstall': return uninstallBridge({ ...options, removeConfig: values['remove-config'] });
   }
@@ -439,7 +542,10 @@ function isMainModule() {
 }
 
 if (isMainModule()) {
-  runManageCli(process.argv.slice(2)).then(result => process.stdout.write(json(result))).catch(error => {
+  runManageCli(process.argv.slice(2)).then(result => {
+    process.stdout.write(json(result));
+    if (result.ok === false) process.exitCode = 1;
+  }).catch(error => {
     console.error(error.message);
     process.exitCode = 1;
   });

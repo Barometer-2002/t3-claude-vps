@@ -1,5 +1,15 @@
 # 运维与排障
 
+## v2 诊断与恢复
+
+运行 `node .\src\cli\manage.mjs diagnose` 检查本机工作区、配置、启动器与注册。追加 `--live` 后使用已配置的 SSH 路由检查 VPS relay 和 Claude 登录状态。若检查失败，诊断输出各环节状态并返回非零退出码。
+
+原项目中用 `jobs` 找到任务编号，再用 `job` 读取状态及日志。若启动器或终端关闭，后台任务仍可独立继续。单独取消用 `job_control` 的 `cancel`。运行器异常退出且写锁未释放时，确认该任务的进程树已退出后使用同一编号调用 `job_control` 的 `reclaim` 和 `confirmedNoDescendants: true`。
+
+`node .\src\cli\manage.mjs rollback` 恢复先前 T3 Provider 注册。`uninstall` 移除本机 v2 版本目录。远端版本目录由 VPS 单独管理。
+
+## v1 运维记录
+
 日常排障优先通过分级检查命令定位问题出在 **本机配置 / 核心桥接 / 共享 Shim / 远端 Relay / 宿主 UI** 哪一层，再决定重载客户端、重装注册还是恢复事务。所有管理命令均从源码根目录运行；自定义目录时沿用安装时的参数或环境变量。
 
 ---

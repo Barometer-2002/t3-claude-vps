@@ -1,0 +1,367 @@
+import { existsSync, realpathSync } from 'node:fs';
+import { mkdir, readFile, rename, rm, stat, unlink, utimes, writeFile } from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { loadBridgeConfig } from '../src/core/config.mjs';
+import { resolveProjectIdentity } from '../src/core/project.mjs';
+import { remotePath, runSshInput, shellQuote } from '../src/core/ssh.mjs';
+
+const UUID_RE = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
+const DEFAULT_LIST_TTL_MS = 2_000;
+
+function javaHash32(str) {
+  let hash = 0;
+  for (let i = 0; i < str.length; i++) {
+    hash = ((hash << 5) - hash + str.charCodeAt(i)) | 0;
+  }
+  return hash;
+}
+
+export function encodeWinProjectDir(cwd) {
+  let normalized;
+  try {
+    normalized = realpathSync(cwd);
+  } catch {
+    normalized = path.resolve(cwd);
+  }
+  const replaced = normalized.replace(/[^a-zA-Z0-9]/g, '-');
+  if (replaced.length <= 200) return replaced;
+  return `${replaced.slice(0, 200)}-${Math.abs(javaHash32(normalized)).toString(36)}`;
+}
+
+export function isValidUuid(value) {
+  return typeof value === 'string' && UUID_RE.test(value);
+}
+
+export function rewriteJsonlRemoteToLocal(content, { remoteCwd, localCwd }) {
+  const lines = [];
+  for (const raw of String(content ?? '').split(/\r?\n/)) {
+    const trimmed = raw.trim();
+    if (!trimmed) continue;
+    try {
+      const obj = JSON.parse(trimmed);
+      if (obj && typeof obj === 'object') {
+        if (typeof obj.cwd === 'string' && (!remoteCwd || obj.cwd === remoteCwd)) {
+          obj.cwd = localCwd;
+        }
+        if (typeof obj.relocatedCwd === 'string' && (!remoteCwd || obj.relocatedCwd === remoteCwd)) {
+          obj.relocatedCwd = localCwd;
+        }
+        lines.push(JSON.stringify(obj));
+        continue;
+      }
+    } catch {}
+    lines.push(trimmed);
+  }
+  return lines.length ? `${lines.join('\n')}\n` : '';
+}
+
+export async function defaultLoadBridgeContext() {
+  if (process.env.CLAUDE_VPS_ACP_DISABLE_MIRROR === '1') return null;
+  const config = await loadBridgeConfig();
+  return { config, projectInfo: cwd => resolveProjectIdentity(cwd, { stateDir: config.stateDir }) };
+}
+
+export async function defaultRunRemoteOp({ config }, op, payload) {
+  const relay = config.remoteRelay ?? config.remoteRoot.replace(/\/+$/, '') + '/current/relay.mjs';
+  const mirrorScript = relay.slice(0, relay.lastIndexOf('/') + 1) + 'acp-session-mirror.mjs';
+  const root = config.remoteWorkspaceRoot ? ' ' + remotePath(config.remoteWorkspaceRoot) : '';
+  const command = `exec ${remotePath(config.remoteNode)} ${remotePath(mirrorScript)} ${shellQuote(op)}${root}`;
+  const result = await runSshInput(config, command, JSON.stringify(payload), { maxOutputBytes: 128 * 1024 * 1024 });
+  if (result.code !== 0) throw new Error(`VPS session mirror ${op} failed (${result.category ?? 'unknown'})`);
+  return JSON.parse(result.stdout);
+}
+
+export async function uploadForkIfNeeded(config, project, sessionId, {
+  mirrorDir = resolveMirrorDir(), runRemoteOp = defaultRunRemoteOp,
+} = {}) {
+  if (process.env.CLAUDE_VPS_ACP_DISABLE_MIRROR === '1' || !isValidUuid(sessionId)) return;
+  const mirror = createSessionMirror({ mirrorDir });
+  const index = await mirror.readIndex();
+  const winKey = encodeWinProjectDir(project.cwd);
+  if (index.sessions[sessionId]?.remoteCwd && index.sessions[sessionId].winKey === winKey) return;
+  const file = path.join(mirrorDir, 'projects', winKey, sessionId + '.jsonl');
+  let content;
+  try { content = await readFile(file, 'utf8'); }
+  catch (error) { if (error.code === 'ENOENT') return; throw error; }
+  await runRemoteOp({ config }, 'upload_fork', {
+    workspaceInfo: { cwd: project.cwd, projectId: project.projectId, machineId: project.machineId },
+    localCwd: project.cwd, sessionId, content, ifAbsent: true,
+  });
+}
+
+export function resolveMirrorDir() {
+  return process.env.CLAUDE_VPS_ACP_MIRROR_DIR
+    ? path.resolve(process.env.CLAUDE_VPS_ACP_MIRROR_DIR)
+    : path.join(process.env.USERPROFILE || os.homedir(), '.claude-vps', 'v2', 'state', 'acp', 'claude-config');
+}
+
+export function createSessionMirror({
+  mirrorDir = resolveMirrorDir(),
+  loadBridgeContext = defaultLoadBridgeContext,
+  runRemoteOp = defaultRunRemoteOp,
+  listTtlMs = DEFAULT_LIST_TTL_MS,
+} = {}) {
+  const indexPath = path.join(mirrorDir, '.mirror-index.json');
+  const listCache = new Map();
+  let bridgePromise = null;
+  let indexWriteChain = Promise.resolve();
+
+  async function getBridge() {
+    if (!bridgePromise) {
+      bridgePromise = loadBridgeContext().catch(err => {
+        bridgePromise = null;
+        throw err;
+      });
+    }
+    return bridgePromise;
+  }
+
+  async function ensureDirs() {
+    await mkdir(path.join(mirrorDir, 'projects'), { recursive: true });
+  }
+
+  async function readIndex() {
+    try {
+      const parsed = JSON.parse(await readFile(indexPath, 'utf8'));
+      if (parsed && typeof parsed === 'object' && parsed.sessions && typeof parsed.sessions === 'object') {
+        return parsed;
+      }
+    } catch {}
+    return { version: 1, sessions: {} };
+  }
+
+  async function writeIndex(nextIndex) {
+    const write = async () => {
+      await ensureDirs();
+      const tmp = `${indexPath}.${process.pid}.${Date.now()}.tmp`;
+      await writeFile(tmp, JSON.stringify(nextIndex, null, 2), 'utf8');
+      await rename(tmp, indexPath);
+    };
+    const next = indexWriteChain.catch(() => {}).then(write);
+    indexWriteChain = next;
+    await next;
+  }
+
+  async function writeMirroredFile(localCwd, sessionId, rawContent, mtimeMs, { remoteCwd } = {}) {
+    const winKey = encodeWinProjectDir(localCwd);
+    const dir = path.join(mirrorDir, 'projects', winKey);
+    await mkdir(dir, { recursive: true });
+    const file = path.join(dir, `${sessionId}.jsonl`);
+    const tmp = `${file}.${process.pid}.${Date.now()}.tmp`;
+    const rewritten = rewriteJsonlRemoteToLocal(rawContent, { remoteCwd, localCwd });
+    await writeFile(tmp, rewritten, 'utf8');
+    await rename(tmp, file);
+    if (Number.isFinite(mtimeMs) && mtimeMs > 0) {
+      const sec = mtimeMs / 1000;
+      await utimes(file, sec, sec).catch(() => {});
+    }
+    return { winKey, file };
+  }
+
+  async function buildWorkspaceInfo(bridge, cwd) {
+    const info = await bridge.projectInfo(cwd);
+    return {
+      cwd: info.cwd,
+      projectId: info.projectId,
+      machineId: info.machineId,
+      machine: info.machine,
+    };
+  }
+
+  function invalidateCacheForCwd(cwd) {
+    if (!cwd) {
+      listCache.clear();
+      return;
+    }
+    const key = path.resolve(cwd).toLowerCase();
+    listCache.delete(key);
+  }
+
+  async function syncSessionList(cwd) {
+    await ensureDirs();
+    if (!cwd || typeof cwd !== 'string') return { skipped: true };
+    const bridge = await getBridge();
+    if (!bridge) return { skipped: true };
+
+    const wsInfo = await buildWorkspaceInfo(bridge, cwd);
+    const cacheKey = wsInfo.cwd.toLowerCase();
+    const cachedAt = listCache.get(cacheKey);
+    if (cachedAt && Date.now() - cachedAt < listTtlMs) {
+      return { cached: true, cwd: wsInfo.cwd };
+    }
+
+    const index = await readIndex();
+    const winKey = encodeWinProjectDir(wsInfo.cwd);
+    const known = {};
+    for (const [sid, meta] of Object.entries(index.sessions)) {
+      if (meta && meta.winKey === winKey) {
+        known[sid] = { mtimeMs: meta.mtimeMs, size: meta.size, hasHead: meta.hasHead === true };
+      }
+    }
+
+    const res = await runRemoteOp(bridge, 'list', { workspaceInfo: wsInfo, known });
+    const remoteCwd = res.remoteCwd;
+    const activeIds = new Set();
+
+    for (const item of res.sessions ?? []) {
+      if (!isValidUuid(item?.id)) continue;
+      activeIds.add(item.id);
+      if (item.unchanged && index.sessions[item.id]) {
+        continue;
+      }
+      if (typeof item.content === 'string') {
+        await writeMirroredFile(wsInfo.cwd, item.id, item.content, item.mtimeMs, { remoteCwd });
+        index.sessions[item.id] = {
+          localCwd: wsInfo.cwd,
+          winKey,
+          remoteCwd,
+          mtimeMs: item.mtimeMs,
+          size: item.size,
+          full: item.full === true,
+          hasHead: true,
+        };
+      }
+    }
+
+    // Prune sessions previously synced from VPS for this workspace that no longer exist on VPS.
+    // Preserve unsynced local-only forks (remoteCwd === null) until their first resume uploads them.
+    for (const [sid, meta] of Object.entries(index.sessions)) {
+      if (meta && meta.winKey === winKey && meta.remoteCwd && !activeIds.has(sid)) {
+        delete index.sessions[sid];
+        await unlink(path.join(mirrorDir, 'projects', winKey, `${sid}.jsonl`)).catch(() => {});
+      }
+    }
+
+    await writeIndex(index);
+    listCache.set(cacheKey, Date.now());
+    return { ok: true, cwd: wsInfo.cwd, count: activeIds.size };
+  }
+
+  async function ensureFullSession(sessionId, cwd) {
+    await ensureDirs();
+    if (!isValidUuid(sessionId)) return { skipped: true };
+    const bridge = await getBridge();
+    if (!bridge) return { skipped: true };
+
+    const index = await readIndex();
+    const resolvedCwd = cwd || index.sessions[sessionId]?.localCwd;
+    if (!resolvedCwd) return { skipped: true };
+
+    const wsInfo = await buildWorkspaceInfo(bridge, resolvedCwd);
+    const winKey = encodeWinProjectDir(wsInfo.cwd);
+    const localFile = path.join(mirrorDir, 'projects', winKey, `${sessionId}.jsonl`);
+    const prev = index.sessions[sessionId];
+    const localExists = existsSync(localFile);
+
+    const req = {
+      workspaceInfo: wsInfo,
+      sessionId,
+      ...(prev && prev.full === true && localExists ? { mtimeMs: prev.mtimeMs, size: prev.size } : {}),
+    };
+    const res = await runRemoteOp(bridge, 'fetch', req);
+    if (!res?.ok) {
+      return res ?? { ok: false, notFound: true };
+    }
+    if (res.unchanged && prev?.full === true && localExists) {
+      return { ok: true, id: sessionId, unchanged: true, localCwd: wsInfo.cwd };
+    }
+    if (typeof res.content === 'string') {
+      await writeMirroredFile(wsInfo.cwd, sessionId, res.content, res.mtimeMs, { remoteCwd: res.remoteCwd });
+      index.sessions[sessionId] = {
+        localCwd: wsInfo.cwd,
+        winKey,
+        remoteCwd: res.remoteCwd,
+        mtimeMs: res.mtimeMs,
+        size: res.size,
+        full: true,
+        hasHead: true,
+      };
+      await writeIndex(index);
+      invalidateCacheForCwd(wsInfo.cwd);
+    }
+    return { ok: true, id: sessionId, synced: true, localCwd: wsInfo.cwd };
+  }
+
+  async function registerSessionLocal(sessionId, cwd) {
+    if (!isValidUuid(sessionId) || !cwd) return;
+    await ensureDirs();
+    const index = await readIndex();
+    const resolved = (() => {
+      try { return realpathSync(cwd); } catch { return path.resolve(cwd); }
+    })();
+    const winKey = encodeWinProjectDir(resolved);
+    const existing = index.sessions[sessionId];
+    if (!existing) {
+      index.sessions[sessionId] = {
+        localCwd: resolved,
+        winKey,
+        remoteCwd: null,
+        mtimeMs: Date.now(),
+        size: 0,
+        full: true,
+        hasHead: true,
+      };
+      await writeIndex(index);
+    }
+    invalidateCacheForCwd(resolved);
+  }
+
+  async function deleteRemoteSession(sessionId, cwd) {
+    if (!isValidUuid(sessionId)) return { skipped: true };
+    const bridge = await getBridge();
+    const index = await readIndex();
+    const resolvedCwd = cwd || index.sessions[sessionId]?.localCwd;
+    const result = bridge && resolvedCwd
+      ? await runRemoteOp(bridge, 'delete', { workspaceInfo: await buildWorkspaceInfo(bridge, resolvedCwd), sessionId })
+      : { skipped: true };
+    if (index.sessions[sessionId]) {
+      const { winKey } = index.sessions[sessionId];
+      delete index.sessions[sessionId];
+      await writeIndex(index);
+      if (winKey) {
+        await unlink(path.join(mirrorDir, 'projects', winKey, `${sessionId}.jsonl`)).catch(() => {});
+      }
+    }
+    invalidateCacheForCwd(resolvedCwd);
+    return result;
+  }
+
+  async function retitleRemoteSession(sessionId, title, cwd) {
+    if (!isValidUuid(sessionId) || typeof title !== 'string' || !title.trim()) return { skipped: true };
+    const bridge = await getBridge();
+    const index = await readIndex();
+    const resolvedCwd = cwd || index.sessions[sessionId]?.localCwd;
+    invalidateCacheForCwd(resolvedCwd);
+    if (!bridge || !resolvedCwd) return { skipped: true };
+    const wsInfo = await buildWorkspaceInfo(bridge, resolvedCwd);
+    const res = await runRemoteOp(bridge, 'retitle', { workspaceInfo: wsInfo, sessionId, title: title.trim() });
+    if (res?.ok && index.sessions[sessionId]) {
+      index.sessions[sessionId].mtimeMs = res.mtimeMs;
+      index.sessions[sessionId].size = res.size;
+      await writeIndex(index);
+      const localFile = path.join(mirrorDir, 'projects', encodeWinProjectDir(wsInfo.cwd), `${sessionId}.jsonl`);
+      await utimes(localFile, res.mtimeMs / 1000, res.mtimeMs / 1000).catch(() => {});
+    }
+    return res;
+  }
+
+  async function resetMirror() {
+    listCache.clear();
+    await rm(mirrorDir, { recursive: true, force: true });
+    await ensureDirs();
+  }
+
+  return {
+    mirrorDir,
+    ensureDirs,
+    syncSessionList,
+    ensureFullSession,
+    registerSessionLocal,
+    deleteRemoteSession,
+    retitleRemoteSession,
+    resetMirror,
+    readIndex,
+    invalidateCacheForCwd,
+  };
+}
