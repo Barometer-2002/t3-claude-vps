@@ -35,3 +35,9 @@ Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{ Comma
 | 非交互 SSH 找不到 Node.js 或 Claude Code | 用 `--remote-node`、`--remote-claude` 在配置中指定 VPS 上的绝对路径。 |
 | SSH 报主机密钥或认证错误 | 核对路由对应的 SSH 别名、VPS 指纹、凭据与免密连接。 |
 | 本机诊断通过，客户端仍打不开 | 核对客户端注册的启动器路径。ACP 升级后需更新宿主保存的路径，T3 Code 需重新加载 Provider。 |
+
+## 已知问题（2026-12-08）
+
+- 经跳板（`ProxyCommand`）连接 VPS 时，超时只结束主 `ssh`，跳板子进程残留并占住管道，`manage install` / `status --live` 会一直挂起。临时办法：用 `Invoke-CimMethod` + `conhost.exe --headless` 脱离会话运行安装。修复方向：超时时结束整棵进程树。
+- 本机测试有两项失败，原因未确认：`project.test.mjs` 的符号链接技能快照、`terminal-ssh.test.mjs` 的回环 sshd 退出码。
+- 经回环 `sshd` 启动的进程访问目录联接或链接时可能报“不受信任的装入点”（如 WinGet 的 `rg.exe`）；是否由会话限制引起尚未验证。
