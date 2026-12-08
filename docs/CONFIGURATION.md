@@ -1,6 +1,6 @@
 # 配置参考
 
-## v2 连接配置
+## 连接配置
 
 `node .\src\cli\manage.mjs configure --ssh-host my-linux-host` 写入 `%USERPROFILE%\.claude-vps\v2\config.json`。它会读取已有连接配置，复用机器身份和 Windows 项目对应的远端目录。运行桥接时可用 `CLAUDE_VPS_CONFIG` 指定配置文件。
 
@@ -19,7 +19,7 @@
 
 `sshMux: true` 允许复用 SSH 会话（启用时终端反向 `-R` 隧道通过同路由独立 OpenSSH 连接建立）。`CLAUDE_VPS_SSH_MUX=0` 可在当前进程环境禁用复用。
 
-常用 v2 可选字段：
+常用可选字段：
 
 | 字段 | 说明 |
 | --- | --- |

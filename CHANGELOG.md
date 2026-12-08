@@ -1,10 +1,10 @@
 # 更新记录
 
-本 fork 的发行记录从 1.0.0 开始。当前安装和迁移见 [安装指南](docs/SETUP.md) 与 [迁移说明](docs/COMPATIBILITY.md)。上一版的源码、文档和安装命令见 [v1.2.1](https://github.com/Barometer-2002/t3-claude-vps/tree/v1.2.1)。
+本 fork 的发行记录从 1.0.0 开始。当前安装和迁移见 [安装指南](docs/SETUP.md) 与 [迁移说明](docs/SETUP.md#5-从-1x-迁移)。上一版的源码、文档和安装命令见 [v1.2.1](https://github.com/Barometer-2002/t3-claude-vps/tree/v1.2.1)。
 
 ## 1.3.0-alpha.1（预发布候选）
 
-本版在 Windows 和 VPS 两端使用独立的 `.claude-vps/v2` 安装目录。试用时从同一份源码安装两端，迁移期间保留旧版安装与项目目录。CodexHost 插件继续使用 1.2.1。安装 ACP 需要 Windows Node.js 24+ 和 npm，T3 与 `chat` 的最低版本为 Node.js 22。[迁移说明](docs/COMPATIBILITY.md) · [安装指南](docs/SETUP.md)
+本版在 Windows 和 VPS 两端使用独立的 `.claude-vps/v2` 安装目录。试用时从同一份源码安装两端，迁移期间保留旧版安装与项目目录。CodexHost 插件继续使用 1.2.1。安装 ACP 需要 Windows Node.js 24+ 和 npm，T3 与 `chat` 的最低版本为 Node.js 22。[迁移说明](docs/SETUP.md#5-从-1x-迁移) · [安装指南](docs/SETUP.md)
 
 **文件与媒体**
 
@@ -82,7 +82,7 @@
 ## 1.1.0 · 2026-11-27
 
 - T3 Shim 把工作区操作呈现为 Read、Grep、Glob、Bash、Edit 和 Write 工具事件，可以附带本机生成的编辑差异。
-- 新增 [ACP v1 包装器](docs/ACP.md)，与 T3 接入共享 Windows Shim。独立模式的安装和诊断可跳过 CodexHost 适配器。
+- 新增 [ACP v1 包装器](docs/SETUP.md#acp-v1)，与 T3 接入共享 Windows Shim。独立模式的安装和诊断可跳过 CodexHost 适配器。
 - VPS relay 合并宿主的 `initialize.appendSystemPrompt` 与桥接说明。文本读取增加 1 基行号参数。
 - 执行侧拒绝未映射的工作区动作。安装器跳过未变更的本机文件，对暂时性 Windows 文件锁重试，并提供独立接入卸载。
 

@@ -5,9 +5,6 @@ claude-path
 node-path
 mcp-config.private.json*
 adapter-selection.json
-plugin/runtime/state/
-plugin/runtime/runtime-context/
-plugin/runtime/node_modules/
 acp/node_modules/
 run/
 transactions/
