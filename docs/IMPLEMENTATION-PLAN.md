@@ -9,7 +9,7 @@
 | Step 0 | 提交已验证的 117/117 本地基线快照（`28b59cc`） | 已完成 |
 | Step 1 | 文件与媒体层：内置 `fastctx` 薄封装、精简 `edit` / `write`、混合媒体块与 16 MiB 帧预算、聚合 MCP 去重 | 已完成 |
 | Step 2 | 终端层：回环 `sshd.exe` + 原生 `Bash`、`device-pwsh` / `device-bash`、`PreToolUse` 白名单与 heredoc 规则校验 | 已完成 |
-| Step 3 | 安装器与文档收尾、复核评审意见、Windows 安装与真实客户端验收 | 进行中。T3 已记录审批与 Diff 事件，待用户确认实际界面 |
+| Step 3 | 安装器与文档收尾、复核评审意见、Windows 安装与真实客户端验收 | 进行中。T3 已记录审批与 Diff 事件；用户对两项人工核对的合并回复为“没看到” |
 
 ## 验收门禁
 
@@ -43,7 +43,13 @@
 | 源码门禁 | 2026-12-09：在本地 main 的 `d502b1c` 上建立独立工作树，运行 `node scripts/check.mjs`、`node scripts/check-public.mjs` 通过。 |
 | 隔离测试 | 2026-12-09：152 项全部通过。测试在主目录（路径含中文）下首次运行时，`manage.test.mjs` 里的 `uninstall.ps1` 用例因未解码 `import.meta.url` 而失败，改用 `fileURLToPath` 后通过。`tests/` 不在公开分发范围内。 |
 | 已安装运行环境 | 2026-12-09：从当前 Windows 启动器指向的 release 运行 `node src/cli/manage.mjs diagnose --live`，退出码 0。工作区、配置、fastctx 握手、Windows SSH、启动器、T3 注册、VPS 中继和认证共 8 项通过。中继协议 3，Claude Code 2.1.339，已登录。ACP 和 mux 两项跳过。本轮未重新安装，未核对远端中继文件哈希。 |
-| 真实客户端验收 | 2026-12-07：T3 对话完成完整模型回合，工作区读写与 PowerShell 可用；`chat` 启动到工作区信任提示；`auto` 模式的新会话在 VPS 上写入、`Read`、删除临时文件通过。该次记录里的 `scp` 双向传输与默认配置不符（默认拒绝 `scp` / `sftp`），需在默认配置下复验。ACP v1 初始化与会话列表只在此前的独立试用版验证过，现用安装未带 ACP。2026-12-09：现用 VPS Claude 在 T3 的 approval-required 模式完成 Read → Edit → Read。该 Edit 的审批事件状态为 completed，客户端 file_change 事件仅替换样例第二行，独立计算的落盘 SHA-256 与预期一致。审批操作者与 Diff 画面待用户确认。 |
+| 真实客户端验收 | 2026-12-07：T3 对话完成完整模型回合，工作区读写与 PowerShell 可用；`chat` 启动到工作区信任提示；`auto` 模式的新会话在 VPS 上写入、`Read`、删除临时文件通过。该次记录里的 `scp` 双向传输与默认配置不符（默认拒绝 `scp` / `sftp`），需在默认配置下复验。ACP v1 初始化与会话列表只在此前的独立试用版验证过，现用安装未带 ACP。2026-12-09：现用 VPS Claude 在 T3 的 approval-required 模式完成 Read → Edit → Read。该 Edit 的审批事件状态为 completed，客户端 file_change 事件仅替换样例第二行，独立计算的落盘 SHA-256 与预期一致。用户对“是否亲自看到并同意 Edit”和“是否在界面看到仅第二行变化的 Diff”两项核对的合并回复为“没看到”。两项均未获得人工确认，实际落盘已核对。 |
+
+#### 首次 Edit 的审批记录
+
+- 验收子线程运行模式为 `approval-required`。按同一工具调用核对，T3 在该子线程记入一个 `file-change` 审批请求。请求从创建到解决用时 48.515 秒，持久化决定为 `acceptForSession`（本会话允许）。
+- 服务器跟踪记录了发往该子线程的 WebSocket `runtime-request.respond` 命令。编排器接收该命令，Claude 适配器处理响应，随后产生只替换第二行的 `file_change` 事件。编辑完成后独立复核文件哈希，与下方预期值一致。
+- 服务器记录了覆盖响应时刻的该子线程订阅。现有跟踪缺少可关联的操作者、设备，以及卡片送达前台或完成渲染的回执。审批卡片和 Diff 的实际显示情况仍以现场观察为准。
 
 ### 复验 T3 审批与 Diff
 
