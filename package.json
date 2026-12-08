@@ -2,6 +2,7 @@
   "name": "t3-claude-vps",
   "version": "1.3.0-alpha.1",
   "private": true,
+  "license": "LGPL-3.0-only",
   "type": "module",
   "description": "Windows T3 Code and ACP bridge for Claude Code on a Linux VPS",
   "engines": {

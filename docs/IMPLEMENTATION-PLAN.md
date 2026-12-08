@@ -9,7 +9,7 @@
 | Step 0 | 提交已验证的 117/117 本地基线快照（`28b59cc`） | 已完成 |
 | Step 1 | 文件与媒体层：内置 `fastctx` 薄封装、精简 `edit` / `write`、混合媒体块与 16 MiB 帧预算、聚合 MCP 去重 | 已完成 |
 | Step 2 | 终端层：回环 `sshd.exe` + 原生 `Bash`、`device-pwsh` / `device-bash`、`PreToolUse` 白名单与 heredoc 规则校验 | 已完成 |
-| Step 3 | 安装器与文档收尾、复核评审意见、Windows 安装与真实客户端验收 | 进行中。T3 审批卡片与 Diff 界面未验收 |
+| Step 3 | 安装器与文档收尾、复核评审意见、Windows 安装与真实客户端验收 | 进行中。T3 已记录审批与 Diff 事件，待用户确认实际界面 |
 
 ## 验收门禁
 
@@ -40,7 +40,13 @@
 
 | 层次 | 1.3.0-alpha.1 |
 | --- | --- |
-| 源码门禁 | 2026-12-09：`check.mjs` 与 `check-public.mjs`（工作区）通过。 |
-| 隔离测试 | 2026-12-09：共 152 项。在 `pwsh` 可用的环境中全部通过；在 `PATH` 里没有 `pwsh.exe` 的环境中为 151/152，唯一失败的是调用 `uninstall.ps1` 的用例（`spawnSync pwsh.exe ENOENT`）。 |
-| 已安装运行环境 | 2026-12-07：从当时的源码安装为现用版本，`diagnose --live` 全部通过（中继协议 3、Claude Code 2.1.337、已登录）。之后的权限与提示词改动为原位替换三个文件并单独部署中继，未重新做完整安装验证。 |
-| 真实客户端验收 | 2026-12-07：T3 对话完成完整模型回合，工作区读写与 PowerShell 可用；`chat` 启动到工作区信任提示；`auto` 模式的新会话在 VPS 上写入、`Read`、删除临时文件通过。该次记录里的 `scp` 双向传输与默认配置不符（默认拒绝 `scp` / `sftp`），需在默认配置下复验。ACP v1 初始化与会话列表只在此前的独立试用版验证过，现用安装未带 ACP。T3 审批卡片与 Diff 界面未验收。 |
+| 源码门禁 | 2026-12-09：在本地 main 的 `d502b1c` 上建立独立工作树，运行 `node scripts/check.mjs`、`node scripts/check-public.mjs` 通过。 |
+| 隔离测试 | 2026-12-09：152 项全部通过。测试在主目录（路径含中文）下首次运行时，`manage.test.mjs` 里的 `uninstall.ps1` 用例因未解码 `import.meta.url` 而失败，改用 `fileURLToPath` 后通过。`tests/` 不在公开分发范围内。 |
+| 已安装运行环境 | 2026-12-09：从当前 Windows 启动器指向的 release 运行 `node src/cli/manage.mjs diagnose --live`，退出码 0。工作区、配置、fastctx 握手、Windows SSH、启动器、T3 注册、VPS 中继和认证共 8 项通过。中继协议 3，Claude Code 2.1.339，已登录。ACP 和 mux 两项跳过。本轮未重新安装，未核对远端中继文件哈希。 |
+| 真实客户端验收 | 2026-12-07：T3 对话完成完整模型回合，工作区读写与 PowerShell 可用；`chat` 启动到工作区信任提示；`auto` 模式的新会话在 VPS 上写入、`Read`、删除临时文件通过。该次记录里的 `scp` 双向传输与默认配置不符（默认拒绝 `scp` / `sftp`），需在默认配置下复验。ACP v1 初始化与会话列表只在此前的独立试用版验证过，现用安装未带 ACP。2026-12-09：现用 VPS Claude 在 T3 的 approval-required 模式完成 Read → Edit → Read。该 Edit 的审批事件状态为 completed，客户端 file_change 事件仅替换样例第二行，独立计算的落盘 SHA-256 与预期一致。审批操作者与 Diff 画面待用户确认。 |
+
+### 复验 T3 审批与 Diff
+
+1. 在独立工作树中新建空目录，在其中以 UTF-8 无 BOM、LF 行尾创建 `sample.txt`。三行依次为 `first line`、`approval before`、`last line`，文件末尾保留 LF。初始 SHA-256 为 `1d27350adcd0d1f18b1b3e5d9d373a5bb7dc7ab9782861632f365ac1862722bc`。
+2. 在 T3 选择现用 VPS Claude provider 和需要审批的模式，请它用工作区工具读取样例，再用一次 edit 将第二行改为 `approval after`。用户在审批卡片中核对工具和路径，点一次性允许。
+3. 用户在 T3 的 Diff 中核对第二行的删除和新增，以及首尾行无变化。用 PowerShell 的 `Get-FileHash -Algorithm SHA256 -LiteralPath <样例路径>` 核对落盘 SHA-256 是否为 `e5882a241abca27d66c773b52e6cada9e401ec27043fd047cdee94fb8435c1d6`，分别记录界面和落盘结果。
