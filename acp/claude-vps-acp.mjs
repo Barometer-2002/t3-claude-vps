@@ -312,6 +312,7 @@ async function main() {
           }
           if (cwd) {
             await mirror.syncSessionList(cwd);
+            if (bridge && reqId !== null) pendingMirrorOps.set(reqId, { op: 'list', cwd });
           }
         } else if (['session/load', 'session/resume', 'session/fork'].includes(msg.method)) {
           await mirror.ensureFullSession(msg.params?.sessionId, cwd);
@@ -321,27 +322,32 @@ async function main() {
         } else if (msg.method === 'session/new' && reqId !== null) {
           pendingMirrorOps.set(reqId, { op: 'new', cwd });
         } else if (msg.method === 'session/delete' && reqId !== null) {
+          const mutationCwd = cwd || transformer.getSessionCwd(msg.params?.sessionId);
+          if (bridge) await mirror.assertSessionProject(msg.params?.sessionId, mutationCwd);
           pendingMirrorOps.set(reqId, {
             op: 'delete',
             sessionId: msg.params?.sessionId,
-            cwd: cwd || transformer.getSessionCwd(msg.params?.sessionId),
+            cwd: mutationCwd,
           });
         } else if (msg.method === 'session/set_title' && reqId !== null) {
+          const mutationCwd = cwd || transformer.getSessionCwd(msg.params?.sessionId);
+          if (bridge) await mirror.assertSessionProject(msg.params?.sessionId, mutationCwd);
           pendingMirrorOps.set(reqId, {
             op: 'retitle',
             sessionId: msg.params?.sessionId,
             title: msg.params?.title,
-            cwd: cwd || transformer.getSessionCwd(msg.params?.sessionId),
+            cwd: mutationCwd,
           });
         }
       } catch (err) {
         if (reqId !== null) {
           pendingMirrorOps.delete(reqId);
-          process.stdout.write(`${JSON.stringify({
+          const failure = transformer.transformAgentToClient(JSON.stringify({
             jsonrpc: '2.0',
             id: msg.id,
             error: { code: -32603, message: err?.message ?? 'Session mirror synchronization failed' },
-          })}\n`);
+          }));
+          process.stdout.write(`${failure}\n`);
         }
         return;
       }
@@ -364,7 +370,10 @@ async function main() {
         pendingMirrorOps.delete(reqId);
         if (!parsed.error) {
           try {
-            if (pending.op === 'delete') {
+            if (pending.op === 'list' && Array.isArray(parsed.result?.sessions)) {
+              parsed.result.sessions = await mirror.filterSessionList(parsed.result.sessions, pending.cwd);
+              line = JSON.stringify(parsed);
+            } else if (pending.op === 'delete') {
               await mirror.deleteRemoteSession(pending.sessionId, pending.cwd);
             } else if (pending.op === 'retitle') {
               await mirror.retitleRemoteSession(pending.sessionId, pending.title, pending.cwd);

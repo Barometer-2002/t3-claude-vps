@@ -1,17 +1,26 @@
 # 上游与第三方许可
 
-T3 Claude VPS 采用 [LGPL-3.0-only](LICENSE)，随附该许可引用的 [GPL v3 全文](LICENSE-GPL-3.0)。上游来源为 [claude-vps-bridge](https://github.com/vv-get-ti/claude-vps-bridge) 的 `0.14.1`（`0acd8a0`）。本项目对上游的主要改动见 [Fork 说明](docs/FORK_CHANGES.md)。
+T3 Claude VPS 采用 [LGPL-3.0-only](LICENSE)，随附该许可引用的 [GPL v3 全文](LICENSE-GPL-3.0)。上游来源为 [claude-vps-bridge](https://github.com/vv-get-ti/claude-vps-bridge) 的 `0.14.1`（`0acd8a0`）。项目变更见 [更新记录](CHANGELOG.md)。
 
-| 组件 | 用途 | 源码或包内许可 |
+## 源码中包含的改编代码
+
+| 来源 | 位置 | 许可 |
 | --- | --- | --- |
-| claude-vps-bridge | SSH 桥接、Windows 工作区运行时、事务部署、CodexHost 插件 | LGPL-3.0-only |
-| [CodexHost](https://github.com/BytePioneer-AI/codex-host) | CodexHost 宿主和远端适配器依赖 | LGPL-3.0-only，按 [依赖策略](installer/dependency-policy.json) 安装 CLI |
-| picomatch 4.0.3 | 路径匹配 | MIT |
-| yaml 2.8.1 | 解析规则与能力元数据 | ISC |
-| @playwright/mcp 0.0.80、Playwright 与 playwright-core | 可选浏览器 MCP 与浏览器执行库 | Apache-2.0 |
-| @agentclientprotocol/claude-agent-acp 0.113.0、@agentclientprotocol/sdk 2.12.0 | ACP 包装器调用的适配器和协议 SDK | Apache-2.0 |
-| @anthropic-ai/claude-agent-sdk 0.3.331 及平台子包 | ACP 适配器依赖 | 主包标记 `SEE LICENSE IN README.md`，平台子包见各自许可文件 |
+| [CC Desk Tunnel](https://github.com/sun168567/cc-desk-tunnel)（`479f0ee`） | `src/core/git-bash.mjs`、`src/core/windows-ssh.mjs`、`src/core/prepare-ssh.ps1`、`src/core/component-host.ps1`，以及 `src/remote/relay.mjs` 中回环 `ssh_config` 的固定 `RemoteCommand` heredoc 布局 | Apache-2.0；全文见 [LICENSE-APACHE-2.0](LICENSE-APACHE-2.0)，署名见 [NOTICE](NOTICE)。被改编的文件头部保留来源与版权声明 |
 
-精确版本、来源、完整性摘要及传递依赖的声明见 [运行时锁文件](plugin/runtime/package-lock.json) 和 [ACP 锁文件](acp/package-lock.json)。安装时下载 npm 包，需保留各包随附的许可文本。Claude Code、T3 Code 和 CodexHost 由各自权利方提供，仓库源码包内只有桥接实现、构建脚本及相关资料。
+改编文件继续保留其 Apache-2.0 声明；本项目其余部分按 LGPL-3.0-only 提供。
 
-`plugin/icon.svg` 和 `docs/assets/t3-architecture.svg` 采用本仓库许可。
+## 运行时调用的外部程序
+
+这些程序不在仓库内，也不随本项目分发，各自保留自己的许可：
+
+| 程序 | 用途 | 许可 |
+| --- | --- | --- |
+| fastctx | 本机读取、搜索、Glob（`fastctx serve`） | MIT OR Apache-2.0 |
+| Win32-OpenSSH | 本机回环 `sshd.exe`，承载 `device-*` 终端 | BSD 类许可 |
+| PowerShell 7 | `device-pwsh` 终端的 shell | MIT |
+| Git for Windows | `device-bash` 终端的 shell | GPL-2.0 及各组件许可 |
+| Claude Code | VPS 上的官方客户端 | Anthropic 的服务条款 |
+| `@agentclientprotocol/claude-agent-acp` 0.113.0 及其传递依赖 | 可选 ACP 包装器；`manage install --with-acp` 时按 [`acp/package-lock.json`](acp/package-lock.json) 从 npm 安装 | Apache-2.0；传递依赖见各包随附的许可文件 |
+
+仓库根目录的 `package.json` 没有任何 npm 运行时依赖。ACP 依赖只在启用 `--with-acp` 时安装，安装后需保留各包随附的许可文本。Claude Code 和 T3 Code 由各自权利方提供，仓库源码包内只有桥接实现、构建脚本及相关资料。

@@ -1,6 +1,6 @@
 import { execFile, spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { constants as fsFlags, realpathSync } from 'node:fs';
+import { constants as fsFlags, existsSync, realpathSync } from 'node:fs';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -24,16 +24,192 @@ const {
 } = await import(wireUrl.href);
 
 export const MIN_CLAUDE_VERSION = '2.1.0';
-export const MAX_MEDIA_BYTES = 5 * 1024 * 1024;
-export const MAX_PROJECT_MEDIA_BYTES = 200 * 1024 * 1024;
-const mediaExtensions = new Set(['.png', '.jpg', '.jpeg', '.webp', '.gif', '.pdf']);
-const nativeTools = [
+const baseNativeTools = [
   'AskUserQuestion', 'WebSearch', 'WebFetch', 'TodoWrite', 'TaskCreate',
   'TaskUpdate', 'TaskList', 'TaskGet', 'ExitPlanMode', 'EnterPlanMode', 'ToolSearch', 'Agent',
+];
+// Read is offered with VPS access: copied files and oversized tool results live on this machine.
+// Read comes with Bash so saved output can be recovered; the Windows PreToolUse hook limits which paths it opens.
+const nativeToolList = (enableBash) => [
+  ...(enableBash ? ['Bash', 'Read'] : []), ...baseNativeTools,
 ].join(',');
-const readRules = ['read', 'list', 'search', 'batch', 'job', 'jobs', 'media'].map(name => `mcp__windows-workspace__${name}`);
-const batchSubTools = ['read', 'list', 'search'].map(name => `mcp__windows-workspace__${name}`);
-const batchRule = 'mcp__windows-workspace__batch';
+const readRules = ['read', 'grep', 'glob'].map(name => `mcp__windows-workspace__${name}`);
+
+// Fixed RemoteCommand scripts adapted from CC Desk Tunnel (Apache-2.0, commit 479f0ee; see NOTICE).
+// `| Out-Default` formats and prints the script's objects before `exit`; without it, objects that
+// need formatting (Get-Location, Get-ChildItem, ...) and all output after them are lost.
+const PWSH_SCRIPT_FROM_STDIN =
+  '[Console]::InputEncoding=[Text.UTF8Encoding]::new($false);[Console]::OutputEncoding=[Console]::InputEncoding;'
+  + '$PSStyle.OutputRendering=[Management.Automation.OutputRendering]::PlainText;$s=[Console]::In.ReadToEnd();'
+  + '$global:LASTEXITCODE=$null;& ([scriptblock]::Create($s))|Out-Default;if($null -ne $LASTEXITCODE){exit $LASTEXITCODE};exit [int](-not $?)';
+const PWSH_REMOTE_COMMAND = `"%CLAUDE_VPS_PWSH%" -NoLogo -NoProfile -NonInteractive -Command "${PWSH_SCRIPT_FROM_STDIN}"`;
+const BASH_REMOTE_COMMAND = 'chcp.com 65001 >nul & "%CLAUDE_VPS_BASH%" -s';
+
+function shQuote(value) {
+  return `'${String(value).replaceAll("'", "'\\''")}'`;
+}
+
+function findSystemProgram(name, env = process.env) {
+  for (const dir of String(env.PATH ?? '').split(path.delimiter)) {
+    if (!dir) continue;
+    const candidate = path.join(dir, name);
+    if (existsSync(candidate)) return candidate;
+  }
+  return path.posix.join('/usr/bin', name);
+}
+
+export function validateTerminalSpec(terminal) {
+  if (!terminal || typeof terminal !== 'object' || Array.isArray(terminal)) {
+    throw failure(ErrorCode.INVALID_ARGUMENT, 'Terminal SSH config must be an object.');
+  }
+  const { port, username, privateKey, hostPublicKey } = terminal;
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    throw failure(ErrorCode.INVALID_ARGUMENT, 'Invalid terminal SSH loopback port.');
+  }
+  if (typeof username !== 'string' || !username.trim() || /[\0\r\n"]/.test(username)) {
+    throw failure(ErrorCode.INVALID_ARGUMENT, 'Invalid terminal SSH username.');
+  }
+  if (typeof privateKey !== 'string' || !privateKey.includes('PRIVATE KEY') || privateKey.includes('\0')) {
+    throw failure(ErrorCode.INVALID_ARGUMENT, 'Invalid terminal SSH private key.');
+  }
+  if (typeof hostPublicKey !== 'string' || !/^[A-Za-z0-9@._+-]+\s+[A-Za-z0-9+/=]+$/.test(hostPublicKey.trim())) {
+    throw failure(ErrorCode.INVALID_ARGUMENT, 'Invalid terminal SSH host public key.');
+  }
+  const rawShells = Array.isArray(terminal.shells) ? terminal.shells : ['pwsh'];
+  const shells = [...new Set(rawShells.filter(s => s === 'pwsh' || s === 'bash'))];
+  if (!shells.includes('pwsh')) shells.unshift('pwsh');
+  return {
+    port,
+    username: username.trim(),
+    privateKey: privateKey.endsWith('\n') ? privateKey : privateKey + '\n',
+    hostPublicKey: hostPublicKey.trim(),
+    shells,
+  };
+}
+
+export function buildSessionSshFiles(sshDir, rawTerminal, { platform = process.platform, env = process.env } = {}) {
+  if (/[\0\r\n"]/.test(sshDir)) {
+    throw failure(ErrorCode.INVALID_ARGUMENT, 'Unsupported session SSH directory path.');
+  }
+  const pathApi = platform === 'win32' ? path.win32 : path.posix;
+  const terminal = validateTerminalSpec(rawTerminal);
+  const identityFile = pathApi.join(sshDir, 'identity');
+  const knownHostsFile = pathApi.join(sshDir, 'known_hosts');
+  const configFile = pathApi.join(sshDir, 'config');
+  const binDir = pathApi.join(sshDir, 'bin');
+  const muxPath = pathApi.join(sshDir, 'mux');
+  const useMux = platform !== 'win32' && Buffer.byteLength(muxPath, 'utf8') <= 88;
+  const hostAliases = ['device', ...terminal.shells.map(shell => `device-${shell}`)];
+  const shellBlocks = terminal.shells.flatMap(shell => {
+    const cmd = (shell === 'bash' ? BASH_REMOTE_COMMAND : PWSH_REMOTE_COMMAND).replaceAll('%', '%%');
+    return [`Host device-${shell}`, `  RemoteCommand ${cmd}`, '  RequestTTY no'];
+  });
+  const configText = [
+    ...shellBlocks,
+    `Host ${hostAliases.join(' ')}`,
+    '  HostName 127.0.0.1',
+    '  ProxyCommand none',
+    `  Port ${terminal.port}`,
+    `  User ${JSON.stringify(terminal.username)}`,
+    `  IdentityFile "${identityFile.replaceAll('\\', '/')}"`,
+    `  UserKnownHostsFile "${knownHostsFile.replaceAll('\\', '/')}"`,
+    '  IdentitiesOnly yes',
+    '  BatchMode yes',
+    '  StrictHostKeyChecking yes',
+    '  ConnectTimeout 15',
+    '  ServerAliveInterval 10',
+    '  ServerAliveCountMax 2',
+    '  ForwardAgent no',
+    '  ClearAllForwardings yes',
+    ...(useMux ? ['  ControlMaster auto', `  ControlPath "${muxPath}"`, '  ControlPersist 600'] : []),
+    '',
+  ].join('\n');
+  const files = new Map([
+    [identityFile, terminal.privateKey],
+    [knownHostsFile, `[127.0.0.1]:${terminal.port} ${terminal.hostPublicKey}\n`],
+    [configFile, configText],
+  ]);
+  const modes = new Map();
+  for (const name of ['ssh', 'scp', 'sftp']) {
+    const wrapper = pathApi.join(binDir, name);
+    const target = platform === 'win32' ? findSystemProgram(name, env) : path.posix.join('/usr/bin', name);
+    const resolvedTarget = platform === process.platform ? findSystemProgram(name, env) : target;
+    files.set(wrapper, `#!/bin/sh\nexec ${shQuote(resolvedTarget)} -F ${shQuote(configFile)} "$@"\n`);
+    modes.set(wrapper, 0o700);
+  }
+  return { sshDir, binDir, configFile, muxPath: useMux ? muxPath : null, files, modes, shells: terminal.shells };
+}
+
+function buildInteractiveHookFiles(sessionDir, hookEndpoint) {
+  if (!hookEndpoint || typeof hookEndpoint !== 'object' || Array.isArray(hookEndpoint)) {
+    throw failure(ErrorCode.INVALID_ARGUMENT, 'Invalid interactive hookEndpoint.');
+  }
+  const { url, token } = hookEndpoint;
+  if (typeof url !== 'string' || !/^http:\/\/127\.0\.0\.1:\d{1,5}\/hook\/pre-tool-use$/.test(url)) {
+    throw failure(ErrorCode.INVALID_ARGUMENT, 'hookEndpoint.url must target loopback /hook/pre-tool-use.');
+  }
+  if (typeof token !== 'string' || token.length < 16 || /[\0\r\n]/.test(token)) {
+    throw failure(ErrorCode.INVALID_ARGUMENT, 'Invalid hookEndpoint.token.');
+  }
+  const tokenFile = path.join(sessionDir, 'hook.token');
+  const scriptFile = path.join(sessionDir, 'hook-pre-tool-use.mjs');
+  const script = [
+    "import { readFileSync } from 'node:fs';",
+    "import http from 'node:http';",
+    `const url = new URL(${JSON.stringify(url)});`,
+    `const tokenFile = ${JSON.stringify(tokenFile)};`,
+    'const VALID = new Set(["allow", "deny", "ask"]);',
+    'const deny = reason => { process.stdout.write(JSON.stringify({ hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "deny", permissionDecisionReason: reason } }) + "\\n"); process.exit(0); };',
+    'let token = "";',
+    'try { token = readFileSync(tokenFile, "utf8").trim(); } catch { deny("Windows PreToolUse hook token unavailable."); }',
+    'let body = "";',
+    'process.stdin.setEncoding("utf8");',
+    'for await (const chunk of process.stdin) { body += chunk; if (body.length > 1024 * 1024) deny("PreToolUse hook input exceeds limit."); }',
+    'const req = http.request({ hostname: url.hostname, port: Number(url.port), path: url.pathname, method: "POST", headers: { "content-type": "application/json", "authorization": "Bearer " + token, "content-length": Buffer.byteLength(body) }, timeout: 10000 }, res => {',
+    '  let out = "";',
+    '  res.setEncoding("utf8");',
+    '  res.on("data", chunk => { out += chunk; if (out.length > 512 * 1024) { req.destroy(); deny("Windows PreToolUse hook response too large."); } });',
+    '  res.on("end", () => {',
+    '    if (res.statusCode !== 200) return deny(`Windows PreToolUse hook returned HTTP ${res.statusCode}.`);',
+    '    try {',
+    '      const parsed = JSON.parse(out);',
+    '      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return deny("Windows PreToolUse hook returned invalid JSON.");',
+    '      const d = parsed.hookSpecificOutput?.permissionDecision;',
+    '      if (d !== undefined && !VALID.has(d)) return deny("Windows PreToolUse hook returned invalid permissionDecision.");',
+    '      process.stdout.write(JSON.stringify(parsed) + "\\n");',
+    '    } catch { deny("Windows PreToolUse hook returned malformed JSON."); }',
+    '  });',
+    '});',
+    'req.on("timeout", () => { req.destroy(); deny("Windows PreToolUse hook timed out."); });',
+    'req.on("error", err => deny(`Windows PreToolUse hook unavailable: ${err.message}`));',
+    'req.end(body || "{}");',
+    '',
+  ].join('\n');
+  const nodeBin = process.execPath || 'node';
+  const command = `${shQuote(nodeBin)} ${shQuote(scriptFile)}`;
+  return {
+    tokenFile,
+    token,
+    scriptFile,
+    script,
+    hooks: {
+      PreToolUse: [
+        { matcher: '^(?:Bash|Read)$', hooks: [{ type: 'command', timeout: 15, command }] },
+        { matcher: '^mcp__windows[-_]workspace__(?:read|edit|write|grep|glob)$', hooks: [{ type: 'command', timeout: 15, command }] },
+      ],
+    },
+  };
+}
+
+async function closeSessionSshMux(sessionDir, env = process.env) {
+  if (process.platform === 'win32' || !sessionDir) return;
+  const muxPath = path.join(sessionDir, 'ssh', 'mux');
+  const configFile = path.join(sessionDir, 'ssh', 'config');
+  if (!existsSync(muxPath) || !existsSync(configFile)) return;
+  await execFileAsync(findSystemProgram('ssh', env), ['-F', configFile, '-O', 'exit', 'device'], {
+    timeout: 2000, killSignal: 'SIGKILL',
+  }).catch(() => {});
+}
 
 function workspaceRuleMatcher(rules) {
   const patterns = rules.filter(rule => typeof rule === 'string').map(rule => {
@@ -47,16 +223,10 @@ function workspaceRuleMatcher(rules) {
 
 function effectiveReadRules({ ask, deny }) {
   const restricted = workspaceRuleMatcher([...ask, ...deny]);
-  const restrictedBatchItem = batchSubTools.some(restricted);
-  return readRules.filter(name => !restricted(name)
-    && !(name === batchRule && restrictedBatchItem));
+  return readRules.filter(name => !restricted(name));
 }
 
 function addWorkspaceReadRules(permissions) {
-  const asks = workspaceRuleMatcher(permissions.ask);
-  // An explicit allow rule can also cover batch. Carry an item's ask to the
-  // outer call so Claude requests approval before the batch reaches Windows.
-  if (batchSubTools.some(asks) && !permissions.ask.includes(batchRule)) permissions.ask.push(batchRule);
   permissions.allow = [...new Set([...permissions.allow, ...effectiveReadRules(permissions)])];
 }
 const lockedFlags = new Set([
@@ -73,7 +243,7 @@ function failure(code, message) {
   return Object.assign(new Error(message), { code });
 }
 
-export const RELAY_CAPABILITIES = ['transcript_read', 'direct_media'];
+export const RELAY_CAPABILITIES = ['transcript_read', 'terminal_ssh'];
 export const MAX_TRANSCRIPT_CHUNK = 4 * 1024 * 1024;
 
 // Hooks run on Windows but Claude Code writes transcripts here. Serve byte ranges of a
@@ -236,7 +406,7 @@ function callerArgs(args) {
 export function buildClaudeSpawnSpec(start, {
   claudeBin = 'claude', claudePrefixArgs = [], env = process.env, projectDir, sessionDir,
 } = {}) {
-  const { probeOnly, directMedia, cliArgs = [], appendSystemPrompt, bridgePrompt } = start;
+  const { probeOnly, cliArgs = [], appendSystemPrompt, bridgePrompt, terminal, allowVpsBash } = start;
   const forwarded = start.permissions ?? start.forwardedSettings?.permissions ?? {};
   const permissions = {};
   for (const category of ['allow', 'ask', 'deny']) {
@@ -258,17 +428,25 @@ export function buildClaudeSpawnSpec(start, {
   }
   const mcpServers = Object.fromEntries((probeOnly === true ? [] : ['windows-workspace', ...names])
     .map(name => [name, { type: 'sdk', name, ...(Object.hasOwn(loading, name) && { alwaysLoad: loading[name] }) }]));
-  // Older launchers still use native Read for PDFs and images they stage on the VPS.
-  const tools = directMedia === true ? nativeTools : 'Read,' + nativeTools;
+  const sshBundle = probeOnly !== true && terminal
+    ? buildSessionSshFiles(path.join(sessionDir, 'ssh'), terminal, { env })
+    : null;
+  const enableBash = probeOnly !== true && (Boolean(sshBundle) || allowVpsBash === true);
+  const toolsFlag = probeOnly === true ? '' : nativeToolList(enableBash);
   const args = [
     ...claudePrefixArgs, '--print', '--verbose', '--input-format', 'stream-json',
     '--output-format', 'stream-json', '--include-partial-messages', '--permission-prompt-tool', 'stdio',
-    '--setting-sources', 'user', '--strict-mcp-config', '--tools', probeOnly === true ? '' : tools,
+    '--setting-sources', 'user', '--strict-mcp-config', '--tools', toolsFlag,
   ];
   const files = new Map();
+  const modes = new Map();
+  if (sshBundle) {
+    for (const [file, contents] of sshBundle.files) files.set(file, contents);
+    for (const [file, mode] of sshBundle.modes) modes.set(file, mode);
+  }
   const settings = path.join(sessionDir, 'settings.json');
   args.push('--settings', settings);
-  files.set(settings, JSON.stringify({ permissions }));
+  files.set(settings, JSON.stringify({ autoMemoryEnabled: false, permissions }));
   if (probeOnly === true) {
     args.push('--mcp-config', JSON.stringify({ mcpServers }));
   } else {
@@ -286,61 +464,17 @@ export function buildClaudeSpawnSpec(start, {
     files.set(prompt, prompts.filter(Boolean).join('\n\n'));
   }
   args.push(...callerArgs(cliArgs));
+  const spawnEnv = { ...env };
+  if (sshBundle) {
+    spawnEnv.PATH = env.PATH ? `${sshBundle.binDir}${path.delimiter}${env.PATH}` : sshBundle.binDir;
+  }
   return {
-    command: claudeBin, args, files,
+    command: claudeBin, args, files, modes,
     options: {
       cwd: projectDir, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true,
-      env: { ...env },
+      env: spawnEnv,
     },
   };
-}
-
-export async function stageProjectMedia(projectDir, { sha256, ext, base64 }, {
-  maxProjectBytes = MAX_PROJECT_MEDIA_BYTES,
-} = {}) {
-  if (typeof sha256 !== 'string' || !/^[a-f0-9]{64}$/i.test(sha256) || !mediaExtensions.has(ext)) {
-    throw failure(ErrorCode.INVALID_ARGUMENT, 'Invalid media hash or extension.');
-  }
-  if (typeof base64 !== 'string' || base64.length > Math.ceil(MAX_MEDIA_BYTES / 3) * 4
-      || !/^[A-Za-z0-9+/]*={0,2}$/.test(base64)) {
-    throw failure(ErrorCode.INVALID_ARGUMENT, 'Invalid media encoding or size.');
-  }
-  const bytes = Buffer.from(base64, 'base64');
-  sha256 = sha256.toLowerCase();
-  if (bytes.length > MAX_MEDIA_BYTES || bytes.toString('base64') !== base64
-      || createHash('sha256').update(bytes).digest('hex') !== sha256) {
-    throw failure(ErrorCode.INVALID_ARGUMENT, 'Media data does not match its encoding, hash or size limit.');
-  }
-  if (bytes.length > maxProjectBytes) throw failure(ErrorCode.INVALID_ARGUMENT, 'Media file exceeds the project cache size.');
-  const directory = path.join(projectDir, '.bridge-media');
-  await fs.mkdir(directory, { recursive: true, mode: 0o700 });
-  const remotePath = path.join(directory, sha256 + ext);
-  const existing = await lstatIfPresent(remotePath);
-  if (existing?.isFile() && existing.size === bytes.length) {
-    return { remotePath, sha256, reused: true };
-  }
-  // The cache only holds copies of Windows files, so the oldest ones make room for new media.
-  const cached = [];
-  for (const entry of await fs.readdir(directory, { withFileTypes: true })) {
-    if (entry.isFile() && /^[a-f0-9]{64}\.(?:png|jpg|jpeg|webp|gif|pdf)$/.test(entry.name)) {
-      const file = path.join(directory, entry.name);
-      const stat = await fs.stat(file).catch(() => null);
-      if (stat) cached.push({ file, size: stat.size, mtimeMs: stat.mtimeMs });
-    }
-  }
-  let total = cached.reduce((sum, item) => sum + item.size, 0);
-  for (const item of cached.sort((a, b) => a.mtimeMs - b.mtimeMs)) {
-    if (total + bytes.length <= maxProjectBytes) break;
-    await fs.rm(item.file, { force: true });
-    total -= item.size;
-  }
-  try {
-    await publishFile(remotePath, bytes);
-    return { remotePath, sha256, reused: false };
-  } catch (error) {
-    if (error.code === 'EEXIST') return { remotePath, sha256, reused: true };
-    throw error;
-  }
 }
 
 export async function runRelay({
@@ -418,12 +552,21 @@ export async function runRelay({
         }
         try {
           const exit = await childClosed;
-          if (sessionDir) { await fs.rm(sessionDir, { recursive: true, force: true }); sessionDir = undefined; }
+          if (sessionDir) {
+            await closeSessionSshMux(sessionDir, env);
+            await fs.rm(sessionDir, { recursive: true, force: true });
+            sessionDir = undefined;
+          }
           send({ type: 'exit', ...exit });
         } finally { clearTimeout(timer); }
       }
     } finally {
-      try { if (sessionDir) await fs.rm(sessionDir, { recursive: true, force: true }); }
+      try {
+        if (sessionDir) {
+          await closeSessionSshMux(sessionDir, env);
+          await fs.rm(sessionDir, { recursive: true, force: true });
+        }
+      }
       finally { writer.end(); await outputDone; }
     }
   }
@@ -436,9 +579,17 @@ export async function runRelay({
         if (child) throw failure(ErrorCode.CONFLICT, 'A Claude session already started.');
         callerArgs(frame.cliArgs ?? []);
         projectDir = await prepareProjectDir(workspaceRoot, frame);
+        await pruneStaleSessionDirs(tempRoot, 'claude-vps-relay-', 'relay.pid');
         sessionDir = await fs.mkdtemp(path.join(tempRoot, 'claude-vps-relay-'));
+        await fs.chmod(sessionDir, 0o700).catch(() => {});
+        await fs.writeFile(path.join(sessionDir, 'relay.pid'), `${process.pid}\n`, { mode: 0o600 });
         const spec = buildClaudeSpawnSpec(frame, { claudeBin, claudePrefixArgs, env, projectDir, sessionDir });
-        for (const [file, contents] of spec.files) await fs.writeFile(file, contents, { mode: 0o600 });
+        for (const [file, contents] of spec.files) {
+          await fs.mkdir(path.dirname(file), { recursive: true, mode: 0o700 });
+          const mode = spec.modes?.get(file) ?? 0o600;
+          await fs.writeFile(file, contents, { mode });
+          if (process.platform !== 'win32') await fs.chmod(file, mode).catch(() => {});
+        }
         if (stopping) return;
         child = spawnImpl(spec.command, spec.args, spec.options);
         childClosed = new Promise(resolve => child.once('close', (code, signal) => { resolve({ code, signal }); requestStop(); }));
@@ -469,13 +620,6 @@ export async function runRelay({
         }
         child.stdin.write(frame.line + '\n');
         return;
-      case 'media_stage':
-        try {
-          if (!child) throw failure(ErrorCode.INVALID_FRAME, 'Expected start before media staging.');
-          const staged = await stageProjectMedia(projectDir, frame);
-          send({ type: 'media_staged', id: frame.id, ...staged });
-        } catch (error) { report(error, frame.id); }
-        return;
       case 'transcript_read':
         try {
           if (!hookTranscripts.has(frame.path)) throw failure(ErrorCode.INVALID_ARGUMENT, 'Transcript was not referenced by a hook in this session.');
@@ -502,14 +646,14 @@ function isPidAlive(pid) {
   }
 }
 
-async function pruneStaleInteractiveDirs(tempRoot, now = Date.now()) {
+async function pruneStaleSessionDirs(tempRoot, prefix, pidFileName, now = Date.now()) {
   try {
     for (const entry of await fs.readdir(tempRoot, { withFileTypes: true })) {
-      if (!entry.isDirectory() || !entry.name.startsWith('claude-vps-chat-')) continue;
+      if (!entry.isDirectory() || !entry.name.startsWith(prefix)) continue;
       const full = path.join(tempRoot, entry.name);
       const stat = await fs.lstat(full).catch(() => null);
       if (stat && !stat.isSymbolicLink() && now - stat.mtimeMs > STALE_INTERACTIVE_MS) {
-        const pidFile = path.join(full, 'shell.pid');
+        const pidFile = path.join(full, pidFileName);
         const pidStat = await fs.lstat(pidFile).catch(() => null);
         if (pidStat?.isFile() && pidStat.size <= 32) {
           const text = (await fs.readFile(pidFile, 'utf8').catch(() => '')).trim();
@@ -523,14 +667,14 @@ async function pruneStaleInteractiveDirs(tempRoot, now = Date.now()) {
 }
 
 export async function prepareInteractiveSession(payload, {
-  workspaceRoot = defaultWorkspaceRoot(), tempRoot = os.tmpdir(), now = Date.now(),
+  workspaceRoot = defaultWorkspaceRoot(), tempRoot = os.tmpdir(), now = Date.now(), env = process.env,
 } = {}) {
   if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
     throw failure(ErrorCode.INVALID_ARGUMENT, 'Interactive prepare payload must be a JSON object.');
   }
   const projectDir = await prepareProjectDir(workspaceRoot, payload);
   await fs.mkdir(tempRoot, { recursive: true, mode: 0o700 });
-  await pruneStaleInteractiveDirs(tempRoot, now);
+  await pruneStaleSessionDirs(tempRoot, 'claude-vps-chat-', 'shell.pid', now);
   const sessionDir = await fs.mkdtemp(path.join(tempRoot, 'claude-vps-chat-'));
   try {
     await fs.chmod(sessionDir, 0o700);
@@ -542,6 +686,7 @@ export async function prepareInteractiveSession(payload, {
     const deny = Array.isArray(payload.permissions?.deny) ? payload.permissions.deny : [];
     const includeReadRules = payload.includeWorkspaceReadRules !== false;
     const settings = {
+      autoMemoryEnabled: false,
       permissions: {
         allow: [...new Set(allow)],
         ask: [...new Set(ask)],
@@ -549,6 +694,28 @@ export async function prepareInteractiveSession(payload, {
       },
     };
     if (includeReadRules) addWorkspaceReadRules(settings.permissions);
+    const hasHook = Boolean(payload.hookEndpoint);
+    let hookBundle = null;
+    if (hasHook) {
+      hookBundle = buildInteractiveHookFiles(sessionDir, payload.hookEndpoint);
+      await fs.writeFile(hookBundle.tokenFile, hookBundle.token + '\n', { mode: 0o600 });
+      await fs.writeFile(hookBundle.scriptFile, hookBundle.script, { mode: 0o700 });
+      if (process.platform !== 'win32') await fs.chmod(hookBundle.scriptFile, 0o700).catch(() => {});
+      settings.hooks = hookBundle.hooks;
+    }
+    // Fail safe: without a PreToolUse hook endpoint, chat 1x does NOT expose device-* SSH aliases
+    // unless the user explicitly opts in via allowUnsafeChatTerminal.
+    let sshBinDir = null;
+    if (payload.terminal && (hasHook || payload.allowUnsafeChatTerminal === true)) {
+      const sshBundle = buildSessionSshFiles(path.join(sessionDir, 'ssh'), payload.terminal, { env });
+      for (const [file, contents] of sshBundle.files) {
+        await fs.mkdir(path.dirname(file), { recursive: true, mode: 0o700 });
+        const mode = sshBundle.modes.get(file) ?? 0o600;
+        await fs.writeFile(file, contents, { mode });
+        if (process.platform !== 'win32') await fs.chmod(file, mode).catch(() => {});
+      }
+      sshBinDir = sshBundle.binDir;
+    }
     const mcpConfig = payload.mcpConfig && typeof payload.mcpConfig === 'object' && !Array.isArray(payload.mcpConfig)
       ? payload.mcpConfig
       : { mcpServers: {} };
@@ -556,6 +723,7 @@ export async function prepareInteractiveSession(payload, {
     await fs.writeFile(mcpFile, JSON.stringify(mcpConfig), { mode: 0o600 });
     await fs.writeFile(settingsFile, JSON.stringify(settings), { mode: 0o600 });
     await fs.writeFile(promptFile, prompt, { mode: 0o600 });
+    const enableBash = Boolean(sshBinDir) || payload.allowVpsBash === true;
     return {
       ok: true,
       projectDir,
@@ -563,7 +731,9 @@ export async function prepareInteractiveSession(payload, {
       mcpFile,
       settingsFile,
       promptFile,
-      nativeTools,
+      sshBinDir,
+      terminalHooked: Boolean(sshBinDir && hasHook),
+      nativeTools: nativeToolList(enableBash),
     };
   } catch (error) {
     await fs.rm(sessionDir, { recursive: true, force: true }).catch(() => {});

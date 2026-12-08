@@ -4,6 +4,8 @@ import { MAX_FRAME_BYTES } from '../shared/wire.mjs';
 import { isReservedWorkspaceServerName, WORKSPACE_SERVER_NAME } from './mcp.mjs';
 
 const ROUTE_RE = /^\/mcp\/([a-zA-Z0-9_-]{1,64})\/?$/;
+const PRE_TOOL_USE_PATH = '/hook/pre-tool-use';
+const VALID_HOOK_DECISIONS = new Set(['allow', 'deny', 'ask']);
 const SUPPORTED_PROTOCOL_VERSIONS = new Set(['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05']);
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '[::1]', '::1']);
 const JSON_HEADERS = {
@@ -77,6 +79,7 @@ function readJsonBody(req, maxBytes) {
 export function createMcpHttpBridge({
   router,
   localPermissions,
+  onPreToolUse,
   host = '127.0.0.1',
   port = 0,
   token = randomBytes(32).toString('hex'),
@@ -119,6 +122,50 @@ export function createMcpHttpBridge({
     }
 
     const pathname = (req.url ?? '/').split('?', 1)[0];
+    if (pathname === PRE_TOOL_USE_PATH) {
+      if (req.method !== 'POST') {
+        sendJson(res, 405, { error: 'Method Not Allowed' }, { allow: 'POST' });
+        return;
+      }
+      const failClosed = reason => sendJson(res, 200, {
+        hookSpecificOutput: {
+          hookEventName: 'PreToolUse',
+          permissionDecision: 'deny',
+          permissionDecisionReason: reason,
+        },
+      });
+      if (typeof onPreToolUse !== 'function') {
+        failClosed('Windows PreToolUse hook evaluator is unavailable.');
+        return;
+      }
+      let payload;
+      try {
+        payload = await readJsonBody(req, Math.min(maxBodyBytes, 1024 * 1024));
+      } catch (error) {
+        failClosed(`Invalid PreToolUse hook payload: ${error?.message || 'parse error'}`);
+        return;
+      }
+      if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+        failClosed('Invalid PreToolUse hook payload: expected JSON object.');
+        return;
+      }
+      try {
+        const result = await onPreToolUse(payload);
+        if (!result || typeof result !== 'object' || Array.isArray(result)) {
+          failClosed('Windows PreToolUse hook returned an invalid response.');
+          return;
+        }
+        const decision = result.hookSpecificOutput?.permissionDecision;
+        if (decision !== undefined && !VALID_HOOK_DECISIONS.has(decision)) {
+          failClosed('Windows PreToolUse hook returned an invalid permissionDecision.');
+          return;
+        }
+        sendJson(res, 200, result);
+      } catch (error) {
+        failClosed(`Windows PreToolUse hook failed: ${error?.message || 'unknown error'}`);
+      }
+      return;
+    }
     const match = ROUTE_RE.exec(pathname);
     if (!match) {
       sendJson(res, 404, { jsonrpc: '2.0', id: null, error: { code: -32004, message: 'Unknown MCP endpoint' } });

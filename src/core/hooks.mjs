@@ -102,14 +102,21 @@ async function localizeTranscripts(payload, localize) {
 }
 
 export function createHookBridge({ hooks = [], cwd, pwshExecutable, toNative = (name, input) => ({ name, input }),
-  localizeTranscript, ruleContext,
+  localizeTranscript, ruleContext, bashPolicy, readPolicy,
 }) {
   const byId = new Map(hooks.map((hook, index) => [prefix + index, hook]));
-  const internal = ruleContext ? new Map([
-    [prefix + 'rules-start', { event: 'UserPromptSubmit', run: ruleContext.start }],
-    [prefix + 'rules-refresh', { event: 'SessionStart', matcher: '^(?:compact|clear)$', run: ruleContext.refresh }],
-    [prefix + 'rules-path', { event: 'PreToolUse', matcher: '^mcp__windows[-_]workspace__(?:read|edit|write|media)$', run: ruleContext.beforeTool }],
-  ]) : new Map();
+  const internal = new Map();
+  if (bashPolicy) {
+    internal.set(prefix + 'bash-policy', { event: 'PreToolUse', matcher: '^Bash$', run: bashPolicy });
+  }
+  if (readPolicy) {
+    internal.set(prefix + 'read-policy', { event: 'PreToolUse', matcher: '^Read$', run: readPolicy });
+  }
+  if (ruleContext) {
+    internal.set(prefix + 'rules-start', { event: 'UserPromptSubmit', run: ruleContext.start });
+    internal.set(prefix + 'rules-refresh', { event: 'SessionStart', matcher: '^(?:compact|clear)$', run: ruleContext.refresh });
+    internal.set(prefix + 'rules-path', { event: 'PreToolUse', matcher: '^mcp__windows[-_]workspace__(?:read|edit|write)$', run: ruleContext.beforeTool });
+  }
   return {
     // Matchers are applied here, because they name native tools (Bash, Edit) and not MCP tools.
     register(existing = {}) {

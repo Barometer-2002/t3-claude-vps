@@ -552,9 +552,20 @@ function presentFastctxAcpToolCall(toolCall, sessionCwd) {
 
 function extractCommandFromToolCall(toolCall) {
   if (!toolCall || typeof toolCall !== 'object') return null;
-  const action = /^mcp__windows[-_]workspace__(read|list|search|batch|edit|write|run|job|jobs|job_control|media)$/.exec(toolCall.name)?.[1];
+  const action = /^mcp__windows[-_]workspace__(read|grep|glob|list|search|batch|edit|write|run|job|jobs|job_control|media)$/.exec(toolCall.name)?.[1];
   if (action && toolCall.rawInput && typeof toolCall.rawInput === 'object') {
-    return `windows-workspace '${JSON.stringify({ ...toolCall.rawInput, action: action === 'job_control' ? 'job' : action })}'`;
+    const mappedAction = action === 'job_control' ? 'job' : action === 'grep' ? 'search' : action === 'glob' ? 'list' : action;
+    const raw = action === 'read' && toolCall.rawInput.path === undefined
+      ? {
+        ...toolCall.rawInput,
+        path: toolCall.rawInput.file_path ?? (Array.isArray(toolCall.rawInput.files)
+          ? (toolCall.rawInput.files.length === 1
+            ? toolCall.rawInput.files[0]?.path
+            : `${toolCall.rawInput.files[0]?.path ?? ''} (+${toolCall.rawInput.files.length - 1})`)
+          : undefined),
+      }
+      : toolCall.rawInput;
+    return `windows-workspace '${JSON.stringify({ ...raw, action: mappedAction })}'`;
   }
   if (typeof toolCall.rawInput?.command === 'string') return toolCall.rawInput.command;
   if (typeof toolCall.input?.command === 'string') return toolCall.input.command;

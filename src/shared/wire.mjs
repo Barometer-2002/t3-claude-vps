@@ -1,9 +1,9 @@
-export const PROTOCOL_VERSION = 2;
+export const PROTOCOL_VERSION = 3;
 export const MAX_FRAME_BYTES = 16 * 1024 * 1024;
 export const ErrorCode = Object.freeze(Object.fromEntries([
   'FRAME_TOO_LARGE', 'INVALID_FRAME', 'BACKPRESSURE_EXCEEDED', 'PROTOCOL_MISMATCH',
   'STREAM_CLOSED', 'INVALID_ARGUMENT', 'NOT_FOUND', 'CONFLICT', 'PATH_OUTSIDE_PROJECT',
-  'TIMEOUT', 'CANCELLED', 'UNSUPPORTED_CLI_VERSION', 'INTERNAL_ERROR',
+  'TIMEOUT', 'CANCELLED', 'UNSUPPORTED_CLI_VERSION', 'UNAVAILABLE', 'INTERNAL_ERROR',
 ].map(code => [code, code])));
 
 function error(code, message) {

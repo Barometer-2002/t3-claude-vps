@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { createHash, randomUUID } from 'node:crypto';
+import { createHash, randomInt, randomUUID } from 'node:crypto';
 import { realpathSync } from 'node:fs';
 import fs from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
@@ -8,20 +8,21 @@ import { createInterface } from 'node:readline';
 import { PassThrough } from 'node:stream';
 import { finished } from 'node:stream/promises';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import packageInfo from '../../package.json' with { type: 'json' };
 import { createT3Adapter, nativeToolCall } from './adapter.mjs';
+import { createNativeBashHook, createNativeReadHook } from '../core/bash-policy.mjs';
 import { isReservedWorkspaceServerName, createMcpRouter, loadLocalMcpServers, sdkMcpServer, WORKSPACE_SERVER_NAME } from '../core/mcp.mjs';
 import { loadProjectSnapshot, migratePermissions, resolveProjectIdentity } from '../core/project.mjs';
 import { buildSessionContext, createProjectRuleContext, joinPromptSections, mergeInitializePrompt } from '../core/context.mjs';
 import { createHookBridge, loadHooks } from '../core/hooks.mjs';
 import { createLocalPermissions } from '../core/permissions.mjs';
-import { createPersistentRunner } from '../core/persistent-runner.mjs';
 import { createTranscriptMirror } from '../core/transcripts.mjs';
-import { openSshSession, remotePath, runSshOneShot } from '../core/ssh.mjs';
+import { buildLoopbackCheckCommand, openSshSession, remotePath, runSshOneShot } from '../core/ssh.mjs';
 import { loadBridgeConfig, resolveRemoteRelayPath } from '../core/config.mjs';
+import { startWindowsSsh } from '../core/windows-ssh.mjs';
 import { createWorkspaceTools } from '../core/workspace.mjs';
 import { createFrameWriter, createHandshakeFrame, ErrorCode, readFrames, validateHandshake } from '../shared/wire.mjs';
 
-const version = '2.0.0';
 const entryDirectory = path.dirname(fileURLToPath(import.meta.url));
 const relayFlags = new Set(['--print', '-p', '--verbose', '--include-partial-messages', '--strict-mcp-config']);
 const relayValueFlags = new Set(['--input-format', '--output-format', '--permission-prompt-tool', '--setting-sources']);
@@ -33,18 +34,36 @@ const nativeValueFlags = new Set([
 ]);
 const record = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 
+const manageShortcuts = new Set(['status', 'diagnose', 'configure', 'install', 'rollback', 'uninstall']);
+const usageText = [
+  'Usage: claude-vps [command] [options]',
+  '',
+  'Commands:',
+  '  (no args) / chat [opts]   Open interactive 1x Claude session on VPS with local MCP & sshd',
+  '  status [--live]           Show local/remote installation status',
+  '  diagnose [--live]         Run local (and optional VPS) health checks',
+  '  configure [--ssh-host <h>]  Write or update v2 bridge configuration',
+  '  rollback                  Restore previous T3 Code provider registration',
+  '  uninstall                 Remove installed local v2 releases',
+  '  auth status [--json]      Check remote Claude Code login state',
+  '  --version [--live]        Show cached or live remote Claude Code version',
+  '  --self-test               Run offline bridge self-test',
+  '',
+  'Chat options: --forward <r:l>  --resume <id>  --no-mcp  --no-workspace  --no-terminal  --unsafe-terminal  -- <claude args>',
+  '',
+].join('\n');
+
 export function parseBridgeArgs(argv) {
   const [command, subcommand] = argv;
+  if (command === 'help' || command === '--help' || command === '-h') return { mode: 'help' };
   if (command === 'manage') return { mode: 'manage', args: argv.slice(1) };
+  if (manageShortcuts.has(command)) return { mode: 'manage', args: argv.slice() };
   if (command === 'chat' || command === 'interactive') return { mode: 'chat', args: argv.slice(1) };
-  if (command === 'push' || command === 'pull') return { mode: command, args: argv.slice(1) };
-  if (command === 'sftp') return { mode: 'sftp', args: argv.slice(1) };
-  if (command === 'forward') return { mode: 'forward', args: argv.slice(1) };
   if (command === 'auth') {
     if (subcommand !== 'status' || argv.slice(2).some(flag => !['--json', '--text'].includes(flag))) {
       throw new Error('Usage: auth status [--json|--text]');
     }
-    return { mode: 'auth', args: argv.slice(1) };
+    return { mode: 'auth', args: argv.slice() };
   }
   const options = {
     mode: 'session', cliArgs: [], mcpConfigs: [], appendPrompts: [], settings: [],
@@ -153,18 +172,15 @@ async function loadSessionInputs(options, config, cwd) {
   }).servers;
   const sdkServers = Object.fromEntries(Object.entries(hostServers).filter(([, definition]) => definition?.type === 'sdk')
     .map(([name, definition]) => [name, sdkMcpServer(name, definition)]));
-  const permissions = { allow: [], ask: [], deny: [] };
   const rawPermissions = { allow: [], ask: [], deny: [] };
   for (const value of settings) {
     const data = await parseJsonOrFile(value, cwd, '--settings');
-    const migrated = migratePermissions(data.permissions).permissions;
-    for (const category of Object.keys(permissions)) {
-      permissions[category].push(...migrated[category]);
+    for (const category of Object.keys(rawPermissions)) {
       if (Array.isArray(data.permissions?.[category])) rawPermissions[category].push(...data.permissions[category]);
     }
   }
   return {
-    externalServers, sdkServers, permissions, rawPermissions,
+    externalServers, sdkServers, rawPermissions,
     prompts: await Promise.all(appendPrompts.map(part => part.text ?? fs.readFile(path.resolve(cwd, part.file), 'utf8'))),
   };
 }
@@ -221,7 +237,49 @@ async function stopSsh(session, writer) {
   finally { clearTimeout(timer); }
 }
 
-async function runSession(options, config, io, sshOptions) {
+async function openDedicatedTerminalTunnel(config, route, remotePort, localPort, sshOptions, signal) {
+  if (!route) throw new Error('SSH mux did not identify the route for the terminal tunnel.');
+  const marker = 'claude-vps-tunnel-ready';
+  const loopback = buildLoopbackCheckCommand([remotePort]);
+  const cmd = `${loopback ? loopback + '; ' : ''}printf '%s\\n' '${marker}'; while IFS= read -r _; do :; done`;
+  const pinned = { ...config, sshRoutes: [route] };
+  const timeout = config.startupTimeoutMs ?? 15000;
+  return await openSshSession(pinned, cmd, {
+    sshPath: config.sshPath,
+    ...sshOptions,
+    disableMux: true,
+    remoteForwards: [`${remotePort}:127.0.0.1:${localPort}`],
+    signal,
+    readyCheck: handle => new Promise((resolve, reject) => {
+      let buf = '';
+      const timer = setTimeout(() => reject(new Error('Timed out opening SSH terminal reverse tunnel')), timeout);
+      const onData = chunk => {
+        buf += chunk.toString('utf8');
+        if (!buf.includes('\n')) return;
+        clearTimeout(timer);
+        handle.stdout.off('data', onData);
+        if (buf.split('\n', 1)[0].trim() === marker) resolve(true);
+        else reject(new Error('Unexpected output while opening SSH terminal reverse tunnel'));
+      };
+      handle.stdout.on('data', onData);
+      void handle.closed.then(() => {
+        clearTimeout(timer);
+        handle.stdout.off('data', onData);
+        reject(new Error('SSH terminal reverse tunnel closed before ready'));
+      });
+    }),
+  });
+}
+
+async function stopTunnel(tunnel) {
+  if (!tunnel) return;
+  try { tunnel.stdin?.end(); } catch { /* ignore */ }
+  const timer = setTimeout(() => tunnel.kill(), 1500);
+  try { await tunnel.closed; }
+  finally { clearTimeout(timer); }
+}
+
+async function runSession(options, config, io, sshOptions = {}) {
   const { stdin, stdout, stderr, cwd } = io;
   const startup = new AbortController();
   const attempts = new WeakMap();
@@ -232,7 +290,7 @@ async function runSession(options, config, io, sshOptions) {
   let startInput;
   const stopping = new Promise(resolve => { requestStop = resolve; });
   const inputReady = new Promise(resolve => { startInput = resolve; });
-  let stopReason, relayExit, session, writer, output, outputDone, adapter, router, input, versionCache;
+  let stopReason, relayExit, session, tunnelSession, localSshd, writer, output, outputDone, adapter, router, input, versionCache;
   let inputQueue = Promise.resolve();
   const stop = (reason, code, error) => {
     if (stopReason) return;
@@ -275,14 +333,20 @@ async function runSession(options, config, io, sshOptions) {
       const { uploadForkIfNeeded } = await import('../../acp/session-mirror.mjs');
       await uploadForkIfNeeded(config, project, options.resumeSessionId);
     }
-    let supervisorExe;
-    for (const candidate of [path.resolve(entryDirectory, '../../claude-vps.exe'), path.resolve(entryDirectory, '../claude-vps.exe')]) {
-      if (await fs.stat(candidate).then(stat => stat.isFile(), () => false)) { supervisorExe = candidate; break; }
+    const wantsTerminal = !probeOnly
+      && config.enableTerminal !== false
+      && !sshOptions.disableTerminal
+      && (typeof sshOptions.startTerminal === 'function' || (process.platform === 'win32' && !sshOptions.spawnImpl));
+    let remoteSshPort;
+    if (wantsTerminal) {
+      localSshd = await (sshOptions.startTerminal ?? startWindowsSsh)({
+        opensshDir: config.opensshDir,
+        pwshExecutable: config.pwshExecutable,
+        signal: startup.signal,
+        onFailure: error => stop('local sshd exited', 1, error),
+      });
+      remoteSshPort = sshOptions.remoteSshPort ?? randomInt(41000, 60000);
     }
-    const runner = createPersistentRunner({
-      project, supervisorExe, stateDir: config.stateDir,
-      pwshExecutable: config.pwshExecutable, consoleEncoding: config.consoleEncoding,
-    });
     if (stopReason) return stopReason.code;
     const requestRelay = (frame, timeout, description) => new Promise((resolve, reject) => {
       if (stopReason) { reject(Object.assign(new Error('Session is closing'), { code: ErrorCode.CANCELLED })); return; }
@@ -303,19 +367,31 @@ async function runSession(options, config, io, sshOptions) {
         reject(error);
       }
     });
-    const stageMedia = ({ sha256, ext, base64 }) => requestRelay(
-      { type: 'media_stage', sha256, ext, base64 }, config.mediaTimeoutMs ?? 15000, 'staging media on the VPS',
-    );
-    session = await openSshSession(config, relayCommand(config), {
-      sshPath: config.sshPath, ...sshOptions, signal: startup.signal,
+    const remoteForwards = localSshd ? [`${remoteSshPort}:127.0.0.1:${localSshd.port}`] : undefined;
+    const loopbackGuard = localSshd ? buildLoopbackCheckCommand([remoteSshPort]) : '';
+    const relay = relayCommand(config);
+    const launchCmd = loopbackGuard ? `${loopbackGuard}; ${relay}` : relay;
+    session = await openSshSession(config, launchCmd, {
+      sshPath: config.sshPath, ...sshOptions, ...(remoteForwards && { remoteForwards }), signal: startup.signal,
+      muxRemoteCommand: relay,
       readyCheck: handle => readRelayHandshake(handle, config.startupTimeoutMs ?? 15000, attempts),
     });
     const ready = attempts.get(session);
     if (ready.error) throw ready.error;
-    const directMedia = ready.handshake.capabilities?.includes?.('direct_media') === true;
-    const workspace = createWorkspaceTools({ project, stageMedia, directMedia, writerRoot: config.stateDir });
+    // ssh-mux ignores remoteForwards, so attach terminal `-R` on a dedicated same-route OpenSSH process.
+    if (localSshd && session.transport === 'mux') {
+      tunnelSession = await openDedicatedTerminalTunnel(
+        config, session.route, remoteSshPort, localSshd.port, sshOptions, startup.signal,
+      );
+      void tunnelSession.closed.then(() => {
+        if (!stopReason) stderr.write('claude-vps: SSH terminal reverse tunnel closed.\n');
+      });
+    }
+    const workspace = createWorkspaceTools({
+      project, fastctxPath: config.fastctxPath, homeDir: config.homeDir, writerRoot: config.stateDir,
+    });
     router = createMcpRouter({
-      workspace, runner, externalServers: probeOnly ? {} : inputs.externalServers,
+      workspace, externalServers: probeOnly ? {} : inputs.externalServers,
       allowedWorkspaceTools: config.allowedWorkspaceTools,
       disabledWorkspaceTools: config.disabledWorkspaceTools,
     });
@@ -331,29 +407,46 @@ async function runSession(options, config, io, sshOptions) {
         { type: 'transcript_read', path: remotePath, offset, fileId }, config.transcriptTimeoutMs ?? 30000, 'reading the VPS transcript',
       ),
     }) : undefined;
+    const projectRules = Object.fromEntries(Object.keys(inputs.rawPermissions).map(key =>
+      [key, [...snapshot.rawPermissions[key], ...inputs.rawPermissions[key]]]));
+    const bashPolicy = probeOnly ? undefined : createNativeBashHook({
+      projectRules,
+      allowedShells: localSshd?.shells ?? [],
+      allowVpsBash: config.allowVpsBash === true,
+      terminalEnabled: Boolean(localSshd),
+    });
     const hookBridge = createHookBridge({
       hooks, cwd: project.cwd, pwshExecutable: config.pwshExecutable, toNative: nativeToolCall,
       localizeTranscript: transcripts?.localize,
+      bashPolicy,
+      readPolicy: probeOnly ? undefined : createNativeReadHook({ allowVpsBash: config.allowVpsBash === true }),
       ruleContext: probeOnly ? undefined : createProjectRuleContext({
-        cwd: project.cwd, homeDir: config.homeDir, snapshot,
+        cwd: project.cwd, homeDir: config.homeDir, snapshot, resumed: Boolean(options.resumeSessionId),
         onNotice: notice => stderr.write(`claude-vps: ${notice}\n`),
       }),
     });
     const context = probeOnly ? undefined : buildSessionContext({
-      project, snapshot, directMedia,
+      project, snapshot,
       preferredFileMcp: config.preferredFileMcp,
-      disabledWorkspaceTools: config.disabledWorkspaceTools,
+      workspaceTools: router.listWorkspaceToolNames(),
+      terminal: { shells: localSshd?.shells ?? [] },
+      allowVpsBash: config.allowVpsBash === true,
     });
     const additions = context ? [...inputs.prompts, context.appendSystemPrompt] : [];
-    const projectRules = Object.fromEntries(Object.keys(inputs.rawPermissions).map(key =>
-      [key, [...snapshot.rawPermissions[key], ...inputs.rawPermissions[key]]]));
     adapter = createT3Adapter({
       hookBridge,
       // The initialize append value takes precedence over the CLI append file.
       ...(context && { mergeAppendPrompt: text => mergeInitializePrompt([context.bridgePrompt, ...additions], text) }),
-      localPermissions: createLocalPermissions({ projectRules }),
+      localPermissions: createLocalPermissions({
+        projectRules,
+        cwd: project.cwd,
+        homeDir: config.homeDir,
+        allowedShells: localSshd?.shells ?? [],
+        allowVpsBash: config.allowVpsBash === true,
+        terminalEnabled: Boolean(localSshd),
+      }),
       initialPermissionMode: options.permissionMode ?? snapshot.defaultMode,
-      mcpRouter: router, mediaPathMap: workspace.getMediaPathMap, snapshot, probeOnly,
+      mcpRouter: router, snapshot, probeOnly,
       baseExternalServers: inputs.externalServers, baseSdkServers: inputs.sdkServers,
       initialSessionId: options.resumeSessionId ?? options.sessionId,
       sendToRelay: frame => {
@@ -369,7 +462,7 @@ async function runSession(options, config, io, sshOptions) {
         void adapter.handleRelayFrame(frame).catch(onError);
       } else if (frame?.type === 'claude_err') {
         stderr.write(frame.text);
-      } else if (frame?.type === 'media_staged' || frame?.type === 'transcript_chunk' || frame?.type === 'error' && frame.id !== undefined) {
+      } else if (frame?.type === 'transcript_chunk' || frame?.type === 'error' && frame.id !== undefined) {
         const finish = pendingRelay.get(frame.id);
         pendingRelay.delete(frame.id);
         finish?.(frame.type === 'error' ? Object.assign(new Error(frame.message), { code: frame.code }) : null, frame);
@@ -392,9 +485,8 @@ async function runSession(options, config, io, sshOptions) {
       if (context) additions.push(await hookBridge.sessionStart(
         options.resumeSessionId ? 'resume' : 'startup', options.resumeSessionId ?? options.sessionId,
       ));
-      const permissions = Object.fromEntries(Object.entries(inputs.permissions).map(([category, rules]) => [
-        category, [...new Set([...snapshot.forwardedSettings.permissions[category], ...rules])],
-      ]));
+      // Path-scoped file rules are checked per call by the adapter, which can ask in the T3 / ACP client.
+      const { permissions } = migratePermissions(projectRules, { localFileRules: true });
       const localMcpServerNames = [...new Set([
         ...router.listOwnedServerNames().filter(name => name !== WORKSPACE_SERVER_NAME), ...Object.keys(inputs.sdkServers),
       ])];
@@ -407,9 +499,19 @@ async function runSession(options, config, io, sshOptions) {
         type: 'start', machineId: project.machineId, projectId: project.projectId, localCwd: project.cwd,
         cliArgs: options.permissionMode || !snapshot.defaultMode ? options.cliArgs
           : [...options.cliArgs, '--permission-mode', snapshot.defaultMode],
-        probeOnly, ...(directMedia && { directMedia }),
+        probeOnly,
         localMcpServerNames, mcpAlwaysLoad,
         permissions,
+        allowVpsBash: config.allowVpsBash === true,
+        ...(localSshd && remoteSshPort && {
+          terminal: {
+            port: remoteSshPort,
+            username: localSshd.username,
+            privateKey: localSshd.privateKey,
+            hostPublicKey: localSshd.hostPublicKey,
+            shells: localSshd.shells,
+          },
+        }),
         // CLI-only clients keep the baseline rules in the append file. SDK initialize replaces
         // that append text and receives current rules through the session hooks instead.
         ...(context && { bridgePrompt: context.bridgePrompt, appendSystemPrompt: joinPromptSections([...additions, context.standaloneRules]) }),
@@ -429,7 +531,10 @@ async function runSession(options, config, io, sshOptions) {
     pendingRelay.clear();
     const [sshClosed, cancelled] = await Promise.allSettled([
       session && (writer ? stopSsh(session, writer) : (session.kill(), session.closed)),
-      router?.cancelAll('Bridge session closed'), inputQueue, versionCache,
+      router?.cancelAll('Bridge session closed'),
+      stopTunnel(tunnelSession),
+      localSshd?.close(),
+      inputQueue, versionCache,
     ]);
     const [adapterClosed] = await Promise.allSettled([adapter?.close()]);
     const [mcpClosed] = await Promise.allSettled([router?.closeAll()]);
@@ -462,7 +567,17 @@ export async function runOfflineSelfTest() {
     const project = await resolveProjectIdentity(cwd, { stateDir });
     assert.equal((await resolveProjectIdentity(cwd, { stateDir })).projectId, project.projectId);
     assert.deepEqual(migratePermissions({ allow: ['Read'] }).permissions.allow, ['mcp__windows-workspace__read']);
-    const workspace = createWorkspaceTools({ project });
+    const workspace = createWorkspaceTools({
+      project,
+      fastctxClient: {
+        async callTool(name, args) {
+          assert.equal(name, 'read');
+          const content = await fs.readFile(args.file_path, 'utf8');
+          return { content: [{ type: 'text', text: content.trimEnd() }] };
+        },
+        async close() {},
+      },
+    });
     router = createMcpRouter({ workspace });
     const inbound = [];
     const { promise: reply, resolve: acknowledge } = Promise.withResolvers();
@@ -473,14 +588,14 @@ export async function runOfflineSelfTest() {
     const relay = frame => adapter.handleRelayFrame({ type: 'claude_out', line: JSON.stringify(frame) });
     const id = 'tool-self-test';
     await relay({ type: 'assistant', message: { content: [
-      { type: 'tool_use', id, name: 'mcp__windows-workspace__read', input: { path: 'sample.txt' } },
+      { type: 'tool_use', id, name: 'mcp__windows-workspace__read', input: { file_path: 'sample.txt' } },
     ] } });
     const timer = setTimeout(acknowledge, 1500);
     try {
       await relay({ type: 'control_request', request_id: 'mcp-self-test', request: {
         subtype: 'mcp_message', server_name: 'windows-workspace',
         message: { jsonrpc: '2.0', id: 1, method: 'tools/call', params: {
-          name: 'read', arguments: { path: 'sample.txt' }, _meta: { 'claudecode/toolUseId': id },
+          name: 'read', arguments: { file_path: 'sample.txt' }, _meta: { 'claudecode/toolUseId': id },
         } },
       } });
       const acknowledged = await reply;
@@ -489,8 +604,8 @@ export async function runOfflineSelfTest() {
     await relay({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: id }] } });
     await adapter.close();
     assert.equal(inbound[0].message.content[0].name, 'Read');
-    assert.equal(inbound[1].tool_use_result.file.content, 'workspace self-test');
-    return { ok: true, version, checks: ['wire', 'project', 'workspace', 'mcp', 'adapter'] };
+    assert.match(inbound[1].tool_use_result.file.content, /workspace self-test/);
+    return { ok: true, version: packageInfo.version, checks: ['wire', 'project', 'workspace', 'mcp', 'adapter'] };
   } finally {
     try { await router?.closeAll(); }
     finally { await fs.rm(base, { recursive: true, force: true }); }
@@ -502,6 +617,10 @@ export async function runBridge(argv = process.argv.slice(2), {
   env = process.env, homeDir = env.USERPROFILE || homedir(), sshOptions,
 } = {}) {
   const options = parseBridgeArgs(argv);
+  if (options.mode === 'help') {
+    stdout.write(usageText);
+    return 0;
+  }
   if (options.mode === 'self-test') {
     stdout.write(JSON.stringify(await runOfflineSelfTest()) + '\n');
     return 0;
@@ -517,29 +636,6 @@ export async function runBridge(argv = process.argv.slice(2), {
     const parsed = parseInteractiveArgs(options.args);
     const config = await loadBridgeConfig({ configPath: parsed.configPath, env, homeDir });
     return runInteractiveSession(parsed, config, { cwd, env, stderr, sshOptions });
-  }
-  if (options.mode === 'push' || options.mode === 'pull') {
-    const { parseTransferArgs, runTransferCommand } = await import('../cli/interactive.mjs');
-    const parsed = parseTransferArgs(options.args);
-    const config = await loadBridgeConfig({ configPath: parsed.configPath, env, homeDir });
-    return runTransferCommand(options.mode, parsed, config, { env, spawnImpl: sshOptions?.spawnImpl });
-  }
-  if (options.mode === 'sftp' || options.mode === 'forward') {
-    const { runForwardCommand, runSftpCommand } = await import('../cli/interactive.mjs');
-    let configPath;
-    const rest = [];
-    for (let i = 0; i < options.args.length; i++) {
-      const arg = options.args[i];
-      if (arg === '--config') {
-        if (i + 1 >= options.args.length) throw new Error('Missing value for --config');
-        configPath = options.args[++i];
-      } else if (arg.startsWith('--config=')) configPath = arg.slice('--config='.length);
-      else rest.push(arg);
-    }
-    const config = await loadBridgeConfig({ configPath, env, homeDir });
-    return options.mode === 'sftp'
-      ? runSftpCommand(rest, config, { env, spawnImpl: sshOptions?.spawnImpl })
-      : runForwardCommand(rest, config, { env, stderr, spawnImpl: sshOptions?.spawnImpl });
   }
   const config = await loadBridgeConfig({ configPath: options.configPath, env, homeDir });
   if (options.mode === 'session') return runSession(options, config, { stdin, stdout, stderr, cwd }, sshOptions);

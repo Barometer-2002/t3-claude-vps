@@ -117,24 +117,28 @@ export function buildSshArgs(route, remoteCmd, options = {}) {
   return args;
 }
 
-export function buildScpArgs(route, { direction, localPath, remoteTarget, recursive = false, connectTimeout } = {}) {
-  if (direction !== 'push' && direction !== 'pull') throw new Error('SCP direction must be "push" or "pull"');
-  if (typeof localPath !== 'string' || !localPath || /[\0\r\n]/.test(localPath)) throw new Error('Invalid local path for scp');
-  if (typeof remoteTarget !== 'string' || !remoteTarget || /[\0\r\n]/.test(remoteTarget)) throw new Error('Invalid remote path for scp');
-  const { args, destination } = buildTransportOptions(route, { connectTimeout }, { portFlag: '-P' });
-  if (recursive) args.push('-r');
-  const remoteSpec = `${destination}:${remoteTarget}`;
-  args.push('--', ...(direction === 'push' ? [localPath, remoteSpec] : [remoteSpec, localPath]));
-  return args;
-}
-
-export function buildSftpArgs(route, { remoteDir, connectTimeout } = {}) {
-  if (remoteDir !== undefined && (typeof remoteDir !== 'string' || /[\0\r\n]/.test(remoteDir))) {
-    throw new Error('Invalid remote path for sftp');
-  }
-  const { args, destination } = buildTransportOptions(route, { connectTimeout }, { portFlag: '-P' });
-  args.push(remoteDir ? `${destination}:${remoteDir}` : destination);
-  return args;
+// Verifies on the Linux VPS (/proc/net/tcp & tcp6) that every reverse-forwarded port listens on a loopback
+// address only. Any other listener (a wildcard from sshd `GatewayPorts yes`, or a specific public address),
+// a port with no visible loopback listener, and any other situation where this cannot be verified end the
+// session before the local port is exposed.
+export function buildLoopbackCheckCommand(remotePorts = []) {
+  const ports = [...new Set(remotePorts.filter(p => Number.isInteger(p) && p >= 1 && p <= 65535))];
+  if (!ports.length) return '';
+  const hexPorts = ports.map(p => p.toString(16).toUpperCase().padStart(4, '0')).join(',');
+  // IPv4 loopback is 127.x.x.x (last hex byte 7F in little-endian), IPv6 loopback is ::1 or its IPv4-mapped form.
+  const program = 'BEGIN{n=split(ports,w,",");for(i=1;i<=n;i++)want[w[i]]=1} '
+    + 'FNR>1&&$4=="0A"{split($2,a,":");if(!(a[2] in want))next;h=a[1];'
+    + 'lb=(length(h)==8)?(substr(h,7,2)=="7F"):(h=="00000000000000000000000001000000"'
+    + '||(substr(h,1,24)=="0000000000000000FFFF0000"&&substr(h,31,2)=="7F"));'
+    + 'if(lb)seen[a[2]]=1;else print h":"a[2]} '
+    + 'END{for(p in want)if(!(p in seen))print "no-loopback-listener:"p}';
+  const unverifiable = 'claude-vps: cannot verify that the reverse-forwarded ports are loopback-only; refusing to expose local port';
+  return [
+    `if ! command -v awk >/dev/null 2>&1 || [ ! -r /proc/net/tcp ]; then echo "${unverifiable}" >&2; exit 1; fi`,
+    `_cvps_bad=$(awk -v ports=${hexPorts} '${program}' /proc/net/tcp $([ -r /proc/net/tcp6 ] && echo /proc/net/tcp6) 2>/dev/null) || { echo "${unverifiable}" >&2; exit 1; }`,
+    'if [ -n "$_cvps_bad" ]; then echo "claude-vps: a reverse-forwarded port is not listening on loopback only ($_cvps_bad; '
+      + 'check VPS sshd GatewayPorts); refusing to expose local port" >&2; exit 1; fi',
+  ].join('; ');
 }
 
 export function classifySshFailure(stderrText, exitCode) {
@@ -156,16 +160,19 @@ export async function openSshSession(config, remoteCmd, options = {}) {
   const routes = normalizeSshRoutes(config.sshRoutes, config.sshHost);
   const spawnImpl = options.spawnImpl ?? spawn;
   let multiplexed;
-  if (config.sshMux === true && config.configPath && !options.disableMux && !options.spawnImpl && !options.signal?.aborted) {
+  const canMux = !options.remoteForwards?.length || options.muxRemoteCommand !== undefined;
+  if (canMux && config.sshMux === true && config.configPath && !options.disableMux && !options.spawnImpl && !options.signal?.aborted) {
     const { trySpawnViaMux } = await import('./ssh-mux.mjs');
-    multiplexed = await trySpawnViaMux(config, remoteCmd, { timeoutMs: options.muxTimeoutMs ?? 10000 });
+    multiplexed = await trySpawnViaMux(config, options.muxRemoteCommand ?? remoteCmd, { timeoutMs: options.muxTimeoutMs ?? 10000 });
     if (options.signal?.aborted) { multiplexed?.kill(); throw abortError(); }
   }
   let lastError;
-  for (const route of multiplexed ? [undefined] : routes?.length ? routes : [config.sshHost]) {
+  const attempts = (routes?.length ? routes : [config.sshHost]).map(route => ({ route }));
+  if (multiplexed) attempts.unshift({ route: multiplexed.muxRoute, muxChild: multiplexed });
+  for (const { route, muxChild } of attempts) {
     if (options.signal?.aborted) throw abortError();
     options.onRouteAttempt?.(route);
-    const child = multiplexed ?? spawnImpl(options.sshPath ?? config.sshPath ?? config.sshExecutable ?? 'ssh',
+    const child = muxChild ?? spawnImpl(options.sshPath ?? config.sshPath ?? config.sshExecutable ?? 'ssh',
       buildSshArgs(route, remoteCmd, options), { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true, env: options.env });
     let stderr = '', settled = false;
     child.stderr?.on('data', chunk => { stderr = (stderr + chunk.toString()).slice(-65536); });
@@ -177,7 +184,7 @@ export async function openSshSession(config, remoteCmd, options = {}) {
     options.signal?.addEventListener('abort', abort, { once: true });
     closed.then(() => options.signal?.removeEventListener('abort', abort));
     const handle = { stdin: child.stdin, stdout: child.stdout, stderr: child.stderr, route,
-      transport: multiplexed ? 'mux' : 'ssh', pid: child.pid, kill: () => child.kill(), closed };
+      transport: muxChild ? 'mux' : 'ssh', pid: child.pid, kill: () => child.kill(), closed };
     try {
       const ready = options.readyCheck ? Promise.resolve().then(() => options.readyCheck(handle)) : new Promise(resolve => setTimeout(() => resolve(true), options.startupGraceMs ?? 100));
       const outcome = await Promise.race([ready.then(value => ({ ready: value })), closed.then(result => ({ result }))]);
@@ -272,73 +279,4 @@ export async function runSshInput(config, remoteCmd, body, { timeout = 30000, ma
   if (signal.aborted) throw new Error('VPS operation timed out after input was sent; remote outcome is unknown');
   if (!bodyWritten && result.code === 0) throw new Error('VPS command closed before accepting the full request');
   return { ...result, route: session.route, stdout: Buffer.concat(chunks).toString('utf8') };
-}
-
-function siblingTool(sshPath, toolName) {
-  if (!sshPath || !path.isAbsolute(sshPath)) return toolName;
-  const ext = path.extname(sshPath);
-  return path.join(path.dirname(sshPath), toolName + ext);
-}
-
-const RETRYABLE_SCP_CATEGORIES = new Set([
-  'connection-timeout', 'connection-refused', 'dns-failed',
-  'network-unreachable', 'proxy-error', 'cloudflared-error',
-]);
-
-export async function runScpTransfer(config, {
-  direction, localPath, remoteTarget, recursive = false, connectTimeout,
-  scpPath = config.scpPath ?? siblingTool(config.sshPath ?? config.sshExecutable, 'scp'),
-  spawnImpl = spawn, env, signal, stdio = 'inherit', stderrStream = process.stderr,
-} = {}) {
-  const routes = normalizeSshRoutes(config.sshRoutes, config.sshHost);
-  const candidates = routes?.length ? routes : [config.sshHost];
-  let lastResult;
-  const childStdio = stdio === 'inherit' ? ['inherit', 'inherit', 'pipe'] : stdio;
-  for (const route of candidates) {
-    if (signal?.aborted) throw abortError();
-    const args = buildScpArgs(route, { direction, localPath, remoteTarget, recursive, connectTimeout });
-    const result = await new Promise((resolve, reject) => {
-      const child = spawnImpl(scpPath, args, { stdio: childStdio, env, windowsHide: stdio !== 'inherit' });
-      let stderr = '';
-      child.stderr?.on('data', chunk => {
-        const text = chunk.toString();
-        stderr = (stderr + text).slice(-65536);
-        if (stdio === 'inherit' && stderrStream) stderrStream.write(chunk);
-      });
-      const onAbort = () => child.kill();
-      signal?.addEventListener('abort', onAbort, { once: true });
-      child.once('error', err => {
-        signal?.removeEventListener('abort', onAbort);
-        reject(err);
-      });
-      child.once('close', (code, sig) => {
-        signal?.removeEventListener('abort', onAbort);
-        resolve({ code, signal: sig, stderr, route, category: code === 0 ? null : classifySshFailure(stderr, code) });
-      });
-    });
-    if (result.code === 0) return result;
-    lastResult = result;
-    // OpenSSH also prints "scp: Connection closed" after a failed connect.
-    // Windows builds can prefix that and file diagnostics with the executable path.
-    const scpErrors = result.stderr.split(/\r?\n/)
-      .map(line => /^(?:[^\r\n]*[\\/])?scp(?:\.exe)?:\s*(.*)$/i.exec(line)?.[1]);
-    const transferError = scpErrors.some(message => message !== undefined && !/^connection closed\s*$/i.test(message));
-    if (transferError || !RETRYABLE_SCP_CATEGORIES.has(result.category)) return result;
-  }
-  return lastResult;
-}
-
-export async function runSftpSession(config, {
-  remoteDir, connectTimeout,
-  sftpPath = config.sftpPath ?? siblingTool(config.sshPath ?? config.sshExecutable, 'sftp'),
-  spawnImpl = spawn, env, stdio = 'inherit',
-} = {}) {
-  const routes = normalizeSshRoutes(config.sshRoutes, config.sshHost);
-  const route = routes?.length ? routes[0] : config.sshHost;
-  const args = buildSftpArgs(route, { remoteDir, connectTimeout });
-  return await new Promise((resolve, reject) => {
-    const child = spawnImpl(sftpPath, args, { stdio, env });
-    child.once('error', reject);
-    child.once('close', (code, sig) => resolve({ code, signal: sig, route }));
-  });
 }

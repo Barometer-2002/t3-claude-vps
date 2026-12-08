@@ -1,25 +1,39 @@
-# 安全说明与漏洞披露
+# 安全说明与信任边界
 
-v2 在 Windows 工具派发时执行本地权限检查。通过审批的工具使用当前 Windows 用户权限，可访问该用户有权操作的路径。远端会话文件与 hook transcript 的读取另有项目或会话归属检查。下表记录 v1 实现。
-
-使用本桥接时，Windows 本机与 Linux VPS 共同参与命令编排与代理调用。请仅在完全信任的 Windows 项目目录、个人可控 VPS、合规 Claude 账号及可信 MCP 服务之间建立连接。
+本项目把运行在 Linux VPS 上的官方 Claude Code 连接到 Windows 本机工作区。**请仅在单租户个人可控 VPS、可信 Windows 项目目录、合规 Claude 账号与可信本地 MCP 服务之间使用。**
 
 ---
 
-## 核心安全边界
+## 1. 信任模型
 
-| 边界区域 | 安全控制机制 |
+- **单租户个人 VPS**：VPS 账户由使用者本人独占。架构**不**假设 VPS 已被同 UID 恶意进程攻破后仍能隔离本机 SSH 凭据；若需多租户或系统级硬隔离，请在独立虚拟机或容器中运行。
+- **防护目标**：
+  1. 防止模型误在 VPS 本地执行项目命令或修改 VPS 状态；
+  2. 在 Windows 本地统一执行显式权限规则（先 `deny`，再 `ask`，后 `allow`）；
+  3. 阻止 SSH 反向转发监听到非回环地址（如 `sshd` 配置了 `GatewayPorts yes`）；
+  4. 本机外部 MCP 的 URL、认证头、环境变量与子进程保留在 Windows，不发送到 VPS；
+  5. 账号登录态与模型网络出口保留在 VPS，不落盘到 Windows。
+
+---
+
+## 2. 各边界控制机制
+
+| 边界区域 | 控制机制 |
 | --- | --- |
-| **VPS 上官方 Claude Code** | 独占账号登录状态与远端请求出口；ACP 模式禁用 `providers/*`、`logout` 与危险 `extraArgs` 篡改。 |
-| **Windows 本地工作区** | 强制执行 `machineId` + `projectId` 身份绑定、真实路径（防符号链接逃逸）校验、内容哈希比对、写入协调锁及同步 Hooks；获准命令与 Stdio MCP 以当前 Windows 用户系统权限运行。 |
-| **ACP 能力收窄与会话隔离** | 移除客户端 `fs`/`terminal` 声明以免绕过执行门；拦截 `sse`/`acp` MCP 与敏感 `env`/`settings`；`session/list`/`load`/`fork`/`delete`/`retitle` 仅在已验证 `.windows-project.json` 的对应工作区内按需同步，且通过 `O_NOFOLLOW` 拒绝符号链接，绝不暴露其他 Windows 项目或 VPS 本机历史。 |
-| **MCP 与凭据隔离** | 含敏感关键字环境变量及本机 HTTP/Stdio MCP 的 URL、Auth Header 与 Env 全部保留在 Windows `LocalMcpHub` 内不跨机发送。 |
-| **权限与 Plan 模式职责** | Windows 工具派发先检查显式 `deny`，再检查 `ask`，并执行 `T3_MCP_*` 过滤和 ACP 绕过拦截。原生工具名映射到工作区别名，带范围的非 Bash `deny` 和 `ask` 映射为工具级审批。派发会检查 `batch` 子项，生成的 Claude 权限设置也会把子工具的审批要求传递给 `batch`。`chat` 模式在本地 HTTP 派发点执行 `deny`，由原生 Claude Code 及宿主处理 `ask` 和 Plan 模式。需系统级硬隔离请在虚拟机或容器中运行。 |
+| **权限判定顺序** | 本地权限检查严格按 `deny → ask → allow` 执行，任何 `ask` 规则不得遮蔽 `deny` 规则；执行 `T3_MCP_*` 过滤与 ACP 绕过拦截。 |
+| **路径级文件规则** | `Read(...)`、`Edit(...)`、`Write(...)`、`Glob(...)`、`Grep(...)` 按调用路径及其解析结果判定，优先执行 `deny`。搜索范围可能覆盖受限制路径时会要求审批。无法解析的匹配模式（如 `[ ]`、`{ }`、`!`）退回整工具审批。T3 和 ACP 在适配器中逐次判定，`chat` 由 `PreToolUse` 请求 Claude 原生审批，HTTP MCP 派发点同时执行明确的 `deny`。 |
+| **文件读取与媒体** | 通过 `windows-workspace` 统一薄封装调用底层 `fastctx`（关闭 `replace`）；原生 `Read`/`Glob`/`Grep` 规则映射到统一工作区工具名；按完整传输帧守住 16 MiB 预算，超限返回可重试分页错误。获准读取使用当前 Windows 用户权限。 |
+| **文件写入** | `edit` / `write` 持有按 Git worktree 根目录隔离的写入协调锁（`withWriter`），并校验会话内已读记录（规范化路径 + `mtime` + `size`）以防盲目覆写；原子临时文件重命名落盘。 |
+| **终端执行** | 本机回环 `sshd.exe` 仅监听 `127.0.0.1:<port>`，运行目录与一次性 Ed25519 密钥仅授予当前用户 SID DACL；由 `KILL_ON_JOB_CLOSE` Job Object 监管。VPS 侧临时 `ssh_config` 与私钥权限为 `0600`，退出时 `trap` 清理并做 PID 感知过期回收。启动前的回环守卫失败关闭：转发端口在 `/proc/net/tcp[6]` 中监听在非回环地址，或无法核验时拒绝启动。Windows `PreToolUse` hook（T3 路径为 `can_use_tool`）检查原生 `Bash`：默认只允许 `device-*`，拒绝 `scp`/`sftp` 与 VPS 本地命令，原生 `Read` 只读本会话的工具输出与任务日志。设 `allowVpsBash: true` 后放行 VPS 本地命令与非标准写法，交给 Claude 当前权限模式审查（`auto` 模式由分类器审查，`bypassPermissions` 不审查）；配置了本地 `Bash(...)` 的 `deny`/`ask` 时，对无法核对的写法继续拒绝或要求审批。放行意味着模型能访问 VPS 上该账户可读写的一切，包括 Claude 登录凭据与会话记录。钩子解析单引号 heredoc 正文匹配本地 `Bash(...)` 规则：拒绝裸 `\r`，PowerShell `&` 按后台运算符切分，`deny`/`ask` 匹配会穿透 `if/then/for/do/!` 前缀、PowerShell 别名（`rm`、`del`、`kill` 等），并把引号/反斜杠/变量拼接的命令词视为动态命令而拒绝自动放行。规则匹配是静态文本分析，不是 shell 沙箱；已获准的脚本仍以当前 Windows 用户权限运行。 |
+| **已知取舍（终端）** | 切至回环 SSH 终端后，shell 命令内产生的文件写入**不**持有 `withWriter` 写锁；旧 `persistent-runner` 断网后 `reclaim` 写锁回收随之移除。 |
+| **`chat` 1× 交互模式** | 本地 HTTP 桥只绑定回环地址，使用 32 字节会话 Bearer（`timingSafeEqual`）并校验 `Origin` 和 MCP 协议版本。默认有 `PreToolUse` 时才发布 `device-*`，由钩子检查终端命令和工作区调用。`allowUnsafeChatTerminal` 在缺少钩子时允许发布别名，`--unsafe-terminal` 则显式停用该钩子。启用无钩子终端时会提示“无规则校验”，本地 `Bash(...)` 规则、VPS 命令检查和目录规则注入随钩子停用。 |
+| **ACP 能力收窄与会话隔离** | 移除客户端 `fs`/`terminal` 声明以防绕过执行门；拒绝符号链接（`O_NOFOLLOW`）；仅在已验证 `.windows-project.json` 的对应工作区内同步会话镜像。 |
+| **外部 MCP 去重与凭据隔离** | 凭据、请求头与进程环境留在本机。聚合 MCP 中与内置工具重复的条目在发现和调用时按名称过滤。已接入的服务仍拥有它们各自的权限。仓库 `.mcp.json` 中的服务需要 Windows 用户级批准，stdio 服务以当前 Windows 用户权限启动。[MCP 配置与批准来源](docs/CONFIGURATION.md#本机-mcp) |
 
 ---
 
-## 报告安全漏洞
+## 3. 报告安全漏洞
 
-如发现潜在安全风险，请优先通过本仓库私密安全报告通道提交；若该通道暂不可用，请先在不泄露细节的情况下简要说明受影响模块并联系维护者转入私密沟通。
+如发现潜在安全风险，请优先通过仓库私密安全报告通道提交；若暂不可用，请先在不泄露利用细节的前提下简要说明受影响模块，联系维护者转入私密沟通。
 
-报告请提供受影响组件版本、部署与权限模式和最小脱敏复现步骤。提交代码前运行 `node scripts/check-public.mjs --staged`。数据流详情见 [架构与数据流](docs/ARCHITECTURE.md)。
+报告请包含受影响提交/版本、部署与权限配置，以及最小脱敏复现步骤。提交代码前必须运行 `node scripts/check-public.mjs --staged`。

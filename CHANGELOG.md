@@ -1,29 +1,71 @@
 # 更新记录
 
-本 fork 的发行记录从 1.0.0 开始。文末保留上游基线及此前的发布历史。当前安装与兼容范围以 [安装指南](docs/SETUP.md) 和 [Fork 说明](docs/FORK_CHANGES.md) 为准。
+本 fork 的发行记录从 1.0.0 开始。当前安装和迁移见 [安装指南](docs/SETUP.md) 与 [迁移说明](docs/COMPATIBILITY.md)。上一版的源码、文档和安装命令见 [v1.2.1](https://github.com/Barometer-2002/t3-claude-vps/tree/v1.2.1)。
 
-## 2.0（未发布）模型视角整理
+## 1.3.0-alpha.1（预发布候选）
 
-- 本机 `command` hooks 恢复执行（`src/core/hooks.mjs`）。
-- 开场信息统一由 `src/core/context.mjs` 生成：Windows 环境、终端行为、本机 MCP、规则与技能清单。
-- `run`/`job` 向模型返回纯文本终端输出；修复表格对象之后脚本退出导致的输出丢失。
-- `read` 单次最多 2000 行或 48 KiB；`search` 支持 `context` 与 `filesOnly`。
+本版在 Windows 和 VPS 两端使用独立的 `.claude-vps/v2` 安装目录。试用时从同一份源码安装两端，迁移期间保留旧版安装与项目目录。CodexHost 插件继续使用 1.2.1。安装 ACP 需要 Windows Node.js 24+ 和 npm，T3 与 `chat` 的最低版本为 Node.js 22。[迁移说明](docs/COMPATIBILITY.md) · [安装指南](docs/SETUP.md)
+
+**文件与媒体**
+
+- 读、批读、搜索、Glob、图片与 PDF 统一由 `windows-workspace` 薄封装拉起的私有 `fastctx.exe serve` 提供（关闭 `replace`），不再自研文件扫描、编码猜测或媒体暂存。批读只登记响应中已实际返回的文件；`grep`/`glob` 的空 `path` 按项目根处理。
+- `edit`（单块与原子 `edits[]`）与 `write` 保留写锁、BOM/CRLF、T3 `unifiedDiff` 与已读覆写保护。落盘前检查编码后的 16 MiB 上限，大量 CRLF 匹配时按编辑位置顺序处理。
+- 外部 MCP 和宿主 SDK MCP 的响应超过桥接帧上限时，仅本次调用返回错误。`chat --no-mcp` 使用空 MCP 配置，提示词依据已启用的工作区工具生成。
+
+**终端**
+
+- 改用 VPS 原生 `Bash`：Windows 本机回环 `sshd.exe` + 反向 `-R` 隧道，`device-pwsh` / `device-bash` 固定 `RemoteCommand` + 单引号 heredoc 传脚本（适配自 CC Desk Tunnel，Apache-2.0）。
+- `PreToolUse` 与 `can_use_tool` 对终端命令做设备别名白名单，并解析 heredoc 正文匹配本地 `Bash(...)` 规则：拒绝裸 `\r`；PowerShell `&` 作后台运算符切分；`if/then/for/do/!`、引号拼接的命令词、反斜杠与 PowerShell 别名（`rm`/`del`/`kill` 等）不再绕过 `deny`/`ask`。
+- 反向转发守卫改为失败关闭：只要转发端口在 `/proc/net/tcp[6]` 中监听在非回环地址，或无法核验，就拒绝启动。
+- 启用 SSH 复用时，会话沿实际命中的 SSH 路由建立独立的终端反向隧道，在隧道验证通过后启动 Claude 会话。`chat` 也沿准备会话使用的路由打开终端。
+- 移除 `runner.mjs`、`persistent-runner.mjs`、`media.mjs` 与 `push`/`pull`/`sftp`/`forward` 等自研路径；终端内文件写入不再持有 `withWriter` 写锁。
+- **行为变化**：`allowVpsBash` 默认开启。VPS 本地命令和非标准写法不再由桥接直接拒绝，交给 Claude 权限模式审查（仅在需要执行本地 `Bash(...)` 规则时保留严格检查）；同时提供原生 `Read` 读取传到 VPS 的文件和超长结果，模型可自行清理 VPS 上的缓存。
+- 提示词写明两点：两端传文件用单独的 `scp` 和 `device` 主机；终端内启动的进程随命令结束，需要常驻时经 WMI 加 `conhost.exe --headless` 启动，避免在桌面弹窗。
+
+**权限**
+
+- 路径级文件规则（`Read(...)`、`Edit(...)`、`Write(...)`、`Glob(...)`、`Grep(...)`）可按路径拒绝或询问，支持 `//c/...`、`~/`、驱动器绝对路径、项目根相对路径与裸名；规则对符号链接、短文件名（8.3）等别名路径同样生效。不支持的模式（`[ ]`、`{ }`、`!`）退回整工具 `ask`。
+- ACP 拦截范围扩大到 `read_text_file`、`write_text_file`、`terminal`、`create_terminal`。
+- T3 和 ACP 通过本地适配器对工作区调用逐次判定权限。`chat` 正常挂接 `PreToolUse` 时，工作区的 `ask` 交给 Claude 原生交互，本地 HTTP MCP 派发点也执行 `deny`。
+- 仓库 `.mcp.json` 中的服务须通过 Windows 用户级配置批准后，才会载入桥接。
+
+**安装与部署**
+
+- 提供 Windows 安装和卸载引导，支持双击、PowerShell 参数及 Agent 执行。卸载恢复先前的 T3 Provider 注册，默认保留 Windows 连接配置与 VPS 部署。
+- `manage.mjs install` 在切换远端版本前校验 relay 协议。若本地尚未启用新启动器便失败，会沿实际部署路由检查 `current`，并在它仍指向本次部署时尝试恢复原目标。安装锁按持有进程判断占用，进程退出后可回收。
+- 本地安装包带上 `LICENSE`、`LICENSE-GPL-3.0`、`LICENSE-APACHE-2.0` 与 `NOTICE`。
+- 重新运行 `configure` 会保留已有的 v2 手工配置。`--ssh-host` 会更新主路由，保留已配置的备用路由。已配置的连接或受支持的旧版配置可提供默认 SSH 主机。
+
+**ACP v1**
+
+- 并发同步会合并会话索引，同一编码目录下的会话按 Windows 项目路径区分。修改标题后，下次加载会重新核对会话内容。
+- 安装使用锁定的 ACP 运行时与 Windows 桥接启动器，Claude Code 运行于 VPS。
+- Windows 启动器完整转发 `auth status`，供 ACP 使用现有 VPS 登录状态。
+
+**许可**
+
+- 仓库仍为 LGPL-3.0-only。适配自 CC Desk Tunnel 的文件保留 Apache-2.0 归属头，新增 `LICENSE-APACHE-2.0`、`NOTICE` 与重写的 `THIRD_PARTY_NOTICES.md`。
+
+**文档**
+
+- 安装、配置、客户端和运维指南使用当前源码入口。旧版安装与运维指南保存在对应发行标签。
+- 当前候选的四层验收状态见 [验收门禁](docs/IMPLEMENTATION-PLAN.md#本次候选验收记录)。
 
 ## 1.2.1 · 2026-12-02
 
 升级需要同时更新 Windows 端和 VPS 端。
 
-- **结构化工作区 MCP**：新增 [远端 MCP 服务](remote/mcp-workspace.py)，提供 `mcp__windows-workspace__read/list/search/batch/edit/write`，与 `windows-workspace` CLI 共用权限检查和工具卡片展示。T3 原生与独立模式默认开启，ACP 默认关闭（`CLAUDE_VPS_WORKSPACE_MCP`）。内置服务占用 `windows-workspace` 名称，同名的自定义 MCP 会报错。
-- **SSH 连接复用**：Windows 端常驻守护进程与 [远端复用服务](remote/ssh-mux-server.mjs) 共用一条 SSH 连接；确认请求未派发时回退直连，结果未知时不重放（`CLAUDE_VPS_SSH_MUX=0` 关闭）。
+- **结构化工作区 MCP**：新增远端 MCP 服务（`remote/mcp-workspace.py`，1.x 源码），提供 `mcp__windows-workspace__read/list/search/batch/edit/write`，与 `windows-workspace` CLI 共用权限检查和工具卡片展示。T3 原生与独立模式默认开启，ACP 默认关闭（`CLAUDE_VPS_WORKSPACE_MCP`）。内置服务占用 `windows-workspace` 名称，同名的自定义 MCP 会报错。
+- **SSH 连接复用**：Windows 端常驻守护进程与远端复用服务（`remote/ssh-mux-server.mjs`，1.x 源码）共用一条 SSH 连接；确认请求未派发时回退直连，结果未知时不重放（`CLAUDE_VPS_SSH_MUX=0` 关闭）。
 - **按 Git Worktree 隔离写锁**：不同 Linked Worktree 的写操作和命令可以并行，同一 Worktree 的根目录与子目录仍然互斥。
-- **默认导入本机 MCP**：共享 Shim 现在默认只读导入 `~/.claude.json` 中的 `mcpServers`（含当前项目条目），其中的 Stdio 服务会在 Windows 本机启动；`CLAUDE_VPS_IMPORT_CLAUDE_MCP=0` 关闭。另支持 `~/.claude-vps/mcp-servers.json` 覆盖层，并新增 `manage-shim.mjs mcp-check` 连通检查。详见 [配置指南](docs/CONFIGURATION.md)。
+- **默认导入本机 MCP**：共享 Shim 现在默认只读导入 `~/.claude.json` 中的 `mcpServers`（含当前项目条目），其中的 Stdio 服务会在 Windows 本机启动；`CLAUDE_VPS_IMPORT_CLAUDE_MCP=0` 关闭。另支持 `~/.claude-vps/mcp-servers.json` 覆盖层，并新增 `manage-shim.mjs mcp-check` 连通检查。
 - **大图片与 PDF 预处理**：超过 5 MiB 的图片在 Windows 端压缩副本后传输，PDF 支持 `pages` 分页导出；原文件不变（`CLAUDE_VPS_MEDIA_AUTO_COMPRESS=0` 关闭自动处理）。
 - **首轮项目摘要**：会话首轮附带限长 4 KiB 的两层目录树与 Git 状态（`CLAUDE_VPS_WORKSPACE_SNAPSHOT=0` 关闭）。
 
 ## 1.2.0 · 2026-12-01
 
-- **ACP v1 完整会话管理与双向隔离镜像**：新增 [本地会话镜像](acp/session-mirror.mjs) 与 [远端镜像脚本](remote/acp-session-mirror.mjs)，通过独立 `CLAUDE_CONFIG_DIR` 与按需单次 SSH 增量同步支持 `session/list`、`session/load`（支持历史 `windows-workspace` 工具卡片重放）、`session/fork`（分叉首次 `--resume` 自动安全回传 VPS）、`session/set_title` 与 `session/delete`；保持严格工作区身份校验与 `O_NOFOLLOW` 边界，不暴露其他 Windows 项目或 VPS 本机历史。
-- **文档全面重写与四种接入对比**：新增 [四种接入方式全量对比](docs/COMPARISON.md)，系统对比 T3 原生接入、T3 + `Claude VPS`、T3 + ACP 与 ACP 本身的功能覆盖与宿主边界；全面更新 `README.md` 与 `docs/*.md`，在首页内置 AI Agent 自动引导安装提示词并重绘双栏分层架构图 [docs/assets/t3-architecture.svg](docs/assets/t3-architecture.svg)。
+- **ACP v1 完整会话管理与双向隔离镜像**：新增本地会话镜像（`acp/session-mirror.mjs`）与远端镜像脚本（`remote/acp-session-mirror.mjs`），通过独立 `CLAUDE_CONFIG_DIR` 与按需单次 SSH 增量同步支持 `session/list`、`session/load`（支持历史 `windows-workspace` 工具卡片重放）、`session/fork`（分叉首次 `--resume` 自动安全回传 VPS）、`session/set_title` 与 `session/delete`；保持严格工作区身份校验与 `O_NOFOLLOW` 边界，不暴露其他 Windows 项目或 VPS 本机历史。
+- **文档全面重写与四种接入对比**：新增四种接入方式全量对比（`docs/COMPARISON.md`，自 1.3 起移除），系统对比 T3 原生接入、T3 + `Claude VPS`、T3 + ACP 与 ACP 本身的功能覆盖与宿主边界；全面更新 `README.md` 与 `docs/*.md`，在首页内置 AI Agent 自动引导安装提示词并重绘双栏分层架构图。
 - **ACP `initialize` 校验修复**：调整 `shim/claude-vps-shim.mjs` 中 `prepareInitializeControlRequest` 对已暂存顶层 `mcpServers` 的检查顺序，保留嵌套 `settings`/环境变量隔离，修复 T3 Code 下 `acpRegistry` 创建会话拦截本地 MCP 传递的错误。
 
 ## 1.1.2 · 2026-12-01

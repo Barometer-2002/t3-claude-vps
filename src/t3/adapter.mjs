@@ -1,16 +1,21 @@
 import { randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { isDeepStrictEqual } from 'node:util';
-import { isReservedWorkspaceServerName, rememberMcpToolAnnotations, sdkMcpServer, WORKSPACE_SERVER_NAME } from '../core/mcp.mjs';
-import { MAX_FRAME_BYTES } from '../shared/wire.mjs';
+import { summarizeNativeBashCommand } from '../core/bash-policy.mjs';
+import {
+  externalToolsListResult, isReservedWorkspaceServerName, isShadowedExternalTool,
+  rememberMcpToolAnnotations, sdkMcpServer, WORKSPACE_SERVER_NAME,
+} from '../core/mcp.mjs';
+import { ErrorCode, MAX_FRAME_BYTES } from '../shared/wire.mjs';
 
 const usagePrefix = 'cvps-usage-';
 const usageWindows = new Set(['five_hour', 'seven_day']);
 const workspacePrefix = 'mcp__windows-workspace__';
 const fastctxReadOnlyRe = /^mcp__(?:[a-zA-Z0-9_-]+__)?fastctx__(read|grep|glob)$/i;
 const toolNames = new Map(Object.entries({
-  read: 'Read', edit: 'Edit', write: 'Write', list: 'Glob', search: 'Grep', batch: 'Bash',
-  run: 'Bash', job: 'Bash', jobs: 'Bash', job_control: 'Bash', media: 'Read',
+  read: 'Read', grep: 'Grep', glob: 'Glob', edit: 'Edit', write: 'Write',
+  list: 'Glob', search: 'Grep',
+  run: 'Bash', job: 'Bash', jobs: 'Bash', job_control: 'Bash',
 }));
 const builtInCommands = new Set(['help', 'clear', 'compact', 'model', 'cost', 'status', 'resume', 'exit', 'quit']);
 const persistent = new Set(['projectSettings', 'localSettings']);
@@ -21,29 +26,40 @@ const taskNotification = frame => frame.origin?.kind === 'task-notification';
 function presentInput(kind, input = {}) {
   const { path, offset, limit, startLine, endLine } = input;
   switch (kind) {
-    case 'read': return defined({
-      file_path: path, offset: startLine ?? (offset === undefined ? undefined : offset + 1),
-      limit: limit ?? (endLine === undefined ? undefined : endLine - (startLine ?? 1) + 1),
-    });
-    case 'media': return defined({ file_path: path });
-    case 'edit': return defined({ file_path: path, old_string: input.oldText, new_string: input.newText, replace_all: Boolean(input.replaceAll) });
+    case 'read': {
+      if (Array.isArray(input.files) && input.files.length) {
+        const first = input.files[0]?.path ?? '';
+        const label = input.files.length === 1 ? first : `${first} (+${input.files.length - 1} more)`;
+        return defined({ file_path: label });
+      }
+      return defined({
+        file_path: input.file_path ?? path,
+        offset: startLine ?? (Number.isInteger(offset) && offset >= 1 ? offset : undefined),
+        limit: limit ?? (endLine === undefined ? undefined : endLine - (startLine ?? 1) + 1),
+      });
+    }
+    case 'edit': {
+      if (Array.isArray(input.edits) && input.edits.length) {
+        return defined({
+          file_path: path,
+          old_string: input.edits.map(item => item?.oldText ?? '').join('\n...\n'),
+          new_string: input.edits.map(item => item?.newText ?? '').join('\n...\n'),
+          replace_all: false,
+        });
+      }
+      return defined({ file_path: path, old_string: input.oldText, new_string: input.newText, replace_all: Boolean(input.replaceAll) });
+    }
     case 'write': return defined({ file_path: path, content: input.content });
+    case 'glob':
     case 'list': return defined({ pattern: input.pattern ?? '*', path });
+    case 'grep':
     case 'search': return defined({
       pattern: input.pattern, path, glob: input.glob, type: input.type,
-      output_mode: input.filesOnly ? 'files_with_matches' : input.count ? 'count' : 'content',
-      '-i': input.ignoreCase || undefined, '-C': input.context,
-      multiline: input.multiline || undefined, head_limit: limit, offset,
+      output_mode: input.output_mode ?? (input.filesOnly ? 'files_with_matches' : input.count ? 'count' : 'content'),
+      '-i': (input.case_insensitive || input.ignoreCase) || undefined,
+      '-C': input.context, '-B': input.before_context, '-A': input.after_context,
+      multiline: input.multiline || undefined, head_limit: input.head_limit ?? limit, offset,
     });
-    case 'batch': {
-      const reqs = Array.isArray(input.requests) ? input.requests : [];
-      const counts = {};
-      for (const item of reqs) {
-        if (typeof item?.tool === 'string') counts[item.tool] = (counts[item.tool] ?? 0) + 1;
-      }
-      const summary = Object.entries(counts).map(([k, n]) => `${k} ×${n}`).join(', ');
-      return { command: `workspace batch (${summary || reqs.length})` };
-    }
     case 'run': return defined({
       command: input.script ?? (input.executable === undefined ? undefined
         : [input.executable, ...(input.args ?? [])].map(arg => /\s/.test(arg) ? JSON.stringify(arg) : arg).join(' ')),
@@ -109,16 +125,23 @@ function extractResultText(content) {
   return '';
 }
 
+function hasMixedContentBlocks(content) {
+  return Array.isArray(content) && content.some(block => block && typeof block === 'object' && block.type !== 'text');
+}
+
 function presentFastctxResult(tool, block) {
   if (block.is_error) return {};
+  const preserveBlocks = hasMixedContentBlocks(block.content);
   const text = extractResultText(block.content);
   const lines = text.trimEnd() ? text.trimEnd().split(/\r?\n/) : [];
   if (tool.fastctx === 'read') {
-    const filePath = tool.input.file_path ?? '';
+    const filePath = tool.input.file_path ?? tool.input.files?.[0]?.path ?? '';
     const startLine = Number.isInteger(tool.input.offset) ? tool.input.offset : 1;
     return {
-      text,
-      result: { type: 'text', file: { filePath, content: text, numLines: lines.length, startLine, totalLines: startLine - 1 + lines.length } },
+      ...(preserveBlocks ? {} : { text }),
+      result: preserveBlocks
+        ? { type: 'media', file: { filePath, numLines: lines.length, startLine, totalLines: startLine - 1 + lines.length } }
+        : { type: 'text', file: { filePath, content: text, numLines: lines.length, startLine, totalLines: startLine - 1 + lines.length } },
     };
   }
   if (tool.fastctx === 'grep') {
@@ -160,16 +183,31 @@ function structuredPatch(diff = '') {
   return hunks;
 }
 
-function presentation(tool, event) {
+function presentation(tool, event, block) {
   const { kind, input } = tool;
-  const filePath = event.path ?? input.path;
+  const filePath = event.path ?? input.file_path ?? input.path;
+  const preserveBlocks = hasMixedContentBlocks(block?.content);
   switch (kind) {
     case 'read': {
-      const { content, startLine, endLine, totalLines } = event;
-      const lines = startLine ? content.split('\n') : [];
+      const content = event.content ?? '';
+      const startLine = event.startLine ?? 1;
+      const numLines = event.numLines ?? (content ? content.split('\n').length : 0);
+      const totalLines = event.totalLines ?? (startLine - 1 + numLines);
+      if (preserveBlocks || event.mediaCount > 0) {
+        return {
+          result: { type: 'media', file: { filePath, numLines, startLine, totalLines } },
+        };
+      }
+      if (event.endLine !== undefined) {
+        const lines = event.startLine ? content.split('\n') : [];
+        return {
+          text: lines.map((line, i) => `${event.startLine + i}\t${line}`).join('\n'),
+          result: { type: 'text', file: { filePath, content, numLines: event.startLine ? event.endLine - event.startLine + 1 : 0, startLine: event.startLine, totalLines: event.totalLines } },
+        };
+      }
       return {
-        text: lines.map((line, i) => `${startLine + i}\t${line}`).join('\n'),
-        result: { type: 'text', file: { filePath, content, numLines: startLine ? endLine - startLine + 1 : 0, startLine, totalLines } },
+        text: content,
+        result: { type: 'text', file: { filePath, content, numLines, startLine, totalLines } },
       };
     }
     case 'edit':
@@ -179,35 +217,49 @@ function presentation(tool, event) {
       const text = create ? `File created successfully at: ${filePath}` : patch.length
         ? `The file ${filePath} has been updated successfully.` : `The file ${filePath} was unchanged.`;
       const fields = kind === 'edit'
-        ? { oldString: input.oldText, newString: input.newText, replaceAll: Boolean(input.replaceAll), userModified: false }
+        ? {
+          oldString: Array.isArray(input.edits) ? input.edits.map(item => item?.oldText ?? '').join('\n...\n') : input.oldText,
+          newString: Array.isArray(input.edits) ? input.edits.map(item => item?.newText ?? '').join('\n...\n') : input.newText,
+          replaceAll: Boolean(input.replaceAll),
+          userModified: false,
+        }
         : { type: create ? 'create' : 'update', content: input.content };
       return { text, result: { ...fields, filePath, structuredPatch: patch } };
     }
+    case 'glob':
     case 'list': {
-      const filenames = event.entries.map(entry => entry.path);
+      if (Array.isArray(event.filenames)) {
+        const text = event.filenames.join('\n') || '(no matching files)';
+        return {
+          text,
+          result: { filenames: event.filenames, numFiles: event.filenames.length, durationMs: 0, truncated: Boolean(event.truncated) },
+        };
+      }
+      const filenames = (event.entries ?? []).map(entry => entry.path);
       return {
-        text: event.entries.map(entry => entry.name + (entry.type === 'directory' ? '/' : '')).join('\n') || '(empty directory)',
+        text: (event.entries ?? []).map(entry => entry.name + (entry.type === 'directory' ? '/' : '')).join('\n') || '(empty directory)',
         result: { filenames, numFiles: filenames.length, durationMs: 0, truncated: event.nextOffset != null },
       };
     }
+    case 'grep':
     case 'search': {
+      if (Array.isArray(event.filenames) && typeof event.content === 'string') {
+        const mode = event.outputMode ?? input.output_mode ?? 'files_with_matches';
+        const content = event.content || 'No matches found.';
+        return {
+          text: content,
+          result: { mode, filenames: event.filenames, numFiles: event.filenames.length, content, numLines: event.numLines ?? 0 },
+        };
+      }
       const mode = event.outputMode ?? (input.filesOnly ? 'files_with_matches' : input.count ? 'count' : 'content');
-      const filenames = [...new Set(event.matches.map(match => match.path))];
+      const matches = event.matches ?? [];
+      const filenames = [...new Set(matches.map(match => match.path))];
       const content = mode === 'files_with_matches'
         ? (filenames.join('\n') || 'No matches found.')
         : mode === 'count'
-          ? (event.matches.map(match => `${match.path}:${match.count ?? match.content}`).join('\n') || 'No matches found.')
-          : (event.matches.map(match => `${match.path}:${match.line}: ${match.content}`).join('\n') || 'No matches found.');
-      return { text: content, result: { mode, filenames, numFiles: filenames.length, content, numLines: event.matches.length } };
-    }
-    case 'batch': {
-      const rows = (event.results ?? []).map(item => (
-        item.ok
-          ? `[${item.index + 1}] ${item.tool}: ok`
-          : `[${item.index + 1}] ${item.tool}: error (${item.error ?? 'failed'})`
-      ));
-      const text = rows.join('\n') || '(empty batch)';
-      return { text, result: { stdout: text, stderr: '', interrupted: false, isImage: false } };
+          ? (matches.map(match => `${match.path}:${match.count ?? match.content}`).join('\n') || 'No matches found.')
+          : (matches.map(match => `${match.path}:${match.line}: ${match.content}`).join('\n') || 'No matches found.');
+      return { text: content, result: { mode, filenames, numFiles: filenames.length, content, numLines: matches.length } };
     }
     case 'run':
     case 'job':
@@ -219,7 +271,6 @@ function presentation(tool, event) {
         .filter(Boolean).join('\n\n');
       return { text, result: { stdout, stderr, interrupted: event.status === 'killed', isImage: false } };
     }
-    case 'media': return { text: `${event.remotePath ? 'Staged' : 'Read'} ${filePath}`, result: { file_path: filePath } };
     default: return {};
   }
 }
@@ -266,7 +317,8 @@ export function createT3Adapter({
   const reservedCommands = new Set(builtInCommands);
   const commands = new Map([...snapshot.commands ?? [], ...snapshot.skills ?? []].map(entry => [entry.name, entry]));
   let externalServers = new Map(Object.entries(baseExternalServers));
-  let sdkServerNames = new Set(Object.keys(baseSdkServers));
+  let sdkServerConfigs = new Map(Object.entries(baseSdkServers));
+  let initialized = false;
   let queue = Promise.resolve();
   let turn;
   let usage;
@@ -278,7 +330,27 @@ export function createT3Adapter({
   const toolPolicy = (server, tool, args, mode) => localPermissions(server, tool, args, mode,
     mcpRouter.isOwnedServer(server) ? mcpRouter.isDiscoveredReadOnly?.(server, tool) : hostAnnotations.get(server)?.get(tool));
 
-  const toRelay = message => sendToRelay({ type: 'claude_in', line: typeof message === 'string' ? message : JSON.stringify(message) });
+  function toRelay(message, line = typeof message === 'string' ? message : JSON.stringify(message)) {
+    const frame = { type: 'claude_in', line };
+    const response = message?.type === 'control_response' ? message.response : undefined;
+    const mcpReply = response?.response?.mcp_response;
+    // The wire embeds the Claude line as a JSON string, so quotes and backslashes count twice.
+    if (mcpReply && line.length * 6 + 64 > MAX_FRAME_BYTES
+        && Buffer.byteLength(JSON.stringify(frame)) > MAX_FRAME_BYTES) {
+      frame.line = JSON.stringify({
+        type: 'control_response',
+        response: {
+          subtype: 'success', request_id: response.request_id,
+          response: { mcp_response: {
+            jsonrpc: '2.0', id: mcpReply.id ?? null,
+            error: { code: -32000, message: 'MCP response exceeds the bridge frame limit. Request a smaller result.',
+              data: { code: ErrorCode.FRAME_TOO_LARGE } },
+          } },
+        },
+      });
+    }
+    return sendToRelay(frame);
+  }
   const toHost = message => writeToHost(typeof message === 'string' ? message : JSON.stringify(message));
   const enqueue = work => {
     const next = queue.then(work);
@@ -354,6 +426,13 @@ export function createT3Adapter({
   }
 
   function displayTool(name, input, id) {
+    if (name === 'Bash' && record(input) && typeof input.command === 'string') {
+      const summary = summarizeNativeBashCommand(input.command);
+      if (summary && !input.description) {
+        return { name: 'Bash', input: { ...input, description: summary } };
+      }
+      return;
+    }
     const kind = workspaceKind(name);
     if (!kind && name !== 'Read') {
       const fc = fastctxKind(name);
@@ -446,7 +525,7 @@ export function createT3Adapter({
         continue;
       }
       const event = mcpRouter.consumeUiEvent(block.tool_use_id);
-      const { text, result } = event && !block.is_error ? presentation(tool, event) : {};
+      const { text, result } = event && !block.is_error ? presentation(tool, event, block) : {};
       emit([text === undefined ? block : { ...block, content: text }], result);
     }
     if (untouched.length) emit(untouched);
@@ -476,12 +555,15 @@ export function createT3Adapter({
       const tool = message.params?.name;
       const args = message.params?.arguments;
       const toolUseId = message.params?._meta?.['claudecode/toolUseId'];
-      const mode = effectiveMode();
-      const decision = await toolPolicy(server_name, tool, args, mode);
-      if (closed) return;
       const reject = reason => answerPermission(frame.request_id, { mcp_response: {
         jsonrpc: '2.0', id: message.id, error: { code: -32000, message: reason },
       } });
+      if (!owned && isShadowedExternalTool(server_name, tool)) {
+        return reject(`Duplicate external MCP tool ${server_name}/${tool} is disabled in favor of built-in windows-workspace tools.`);
+      }
+      const mode = effectiveMode();
+      const decision = await toolPolicy(server_name, tool, args, mode);
+      if (closed) return;
       const explicit = explicitApprovals.get(toolUseId);
       explicitApprovals.delete(toolUseId);
       const approved = explicit && explicit.tool === `mcp__${server_name}__${tool}` && isDeepStrictEqual(explicit.input, args);
@@ -491,7 +573,7 @@ export function createT3Adapter({
       }
       if (closed) return;
       if (owned !== mcpRouter.isOwnedServer(server_name)) return reject('MCP server changed during the tool request. Try again.');
-    } else if (!owned && sdkServerNames.has(server_name) && message?.method === 'tools/list' && Object.hasOwn(message, 'id')) {
+    } else if (!owned && message?.method === 'tools/list' && Object.hasOwn(message, 'id')) {
       hostDiscovery.set(frame.request_id, { server: server_name, id: message.id, cursor: message.params?.cursor });
     }
     if (!owned) return toHost(line);
@@ -506,12 +588,37 @@ export function createT3Adapter({
   }
 
   // Hooks may take seconds, so they answer outside the ordered output queue.
+  // PreToolUse hooks fail closed so policy checks are never bypassed on error.
   function relayHook(message) {
     const { callback_id, input } = message.request;
-    return hookBridge.run(callback_id, input).catch(error => ({ systemMessage: `Local hook error: ${error.message}` }))
-      .then(response => {
-        if (!closed) toRelay({ type: 'control_response', response: { subtype: 'success', request_id: message.request_id, response } });
-      });
+    const isPreToolUse = input?.hook_event_name === 'PreToolUse';
+    const failClosed = reason => ({
+      hookSpecificOutput: {
+        hookEventName: 'PreToolUse',
+        permissionDecision: 'deny',
+        permissionDecisionReason: reason,
+      },
+    });
+    const validDecisions = new Set(['allow', 'deny', 'ask']);
+    return hookBridge.run(callback_id, input).then(
+      response => {
+        if (isPreToolUse) {
+          if (!response || typeof response !== 'object' || Array.isArray(response)) {
+            return failClosed('Local PreToolUse hook returned an invalid response.');
+          }
+          const decision = response.hookSpecificOutput?.permissionDecision;
+          if (decision !== undefined && !validDecisions.has(decision)) {
+            return failClosed('Local PreToolUse hook returned an invalid permissionDecision.');
+          }
+        }
+        return response;
+      },
+      error => isPreToolUse
+        ? failClosed(`Local PreToolUse hook failed: ${error?.message || 'unknown error'}`)
+        : ({ systemMessage: `Local hook error: ${error?.message || 'unknown error'}` }),
+    ).then(response => {
+      if (!closed) toRelay({ type: 'control_response', response: { subtype: 'success', request_id: message.request_id, response } });
+    });
   }
 
   function handleRelayFrame(frame) {
@@ -579,7 +686,11 @@ export function createT3Adapter({
         const request = message.request;
         if (typeof request.permissionMode === 'string') permissionMode = request.permissionMode;
         const tool = /^mcp__(.+?)__(.+)$/.exec(request.tool_name);
-        const decision = tool && await toolPolicy(tool[1], tool[2], request.input, effectiveMode());
+        const decision = tool
+          ? await toolPolicy(tool[1], tool[2], request.input, effectiveMode())
+          : request.tool_name === 'Bash'
+            ? await toolPolicy('native', 'Bash', request.input, effectiveMode())
+            : undefined;
         if (decision?.kind === 'deny') return answerPermission(message.request_id, { behavior: 'deny', message: decision.reason });
         if (decision?.kind === 'allow') return answerPermission(message.request_id, { behavior: 'allow', updatedInput: request.input });
         approvals.set(message.request_id, request);
@@ -646,7 +757,7 @@ export function createT3Adapter({
     }
     const owned = probeOnly ? [] : [...new Set([WORKSPACE_SERVER_NAME, ...mcpRouter.listOwnedServerNames()])];
     externalServers = new Map(owned.filter(name => next.has(name)).map(name => [name, next.get(name)]));
-    sdkServerNames = new Set(sdk.keys());
+    sdkServerConfigs = new Map(sdk);
     const stubs = Object.fromEntries([...sdk, ...owned.map(name => [name, sdkMcpServer(name, externalServers.get(name))])]);
     return toRelay({ ...message, request: { ...request, [key]: stubs } });
   }
@@ -658,17 +769,28 @@ export function createT3Adapter({
       hostDiscovery.delete(response.request_id);
       const reply = response.response?.mcp_response;
       if (response.subtype === 'success' && reply?.id === discovery.id && reply.result) {
+        // Host-provided servers are discovered on demand like local ones; only t3-code keeps its alwaysLoad hints.
+        const filteredResult = externalToolsListResult(discovery.server, reply.result, sdkServerConfigs.get(discovery.server));
         const previous = discovery.cursor === undefined ? undefined : hostAnnotations.get(discovery.server);
-        hostAnnotations.set(discovery.server, rememberMcpToolAnnotations(previous, reply.result));
+        hostAnnotations.set(discovery.server, rememberMcpToolAnnotations(previous, filteredResult));
+        if (filteredResult !== reply.result) {
+          return toRelay({
+            ...message,
+            response: {
+              ...response,
+              response: { ...response.response, mcp_response: { ...reply, result: filteredResult } },
+            },
+          });
+        }
       }
-      return toRelay(line);
+      return toRelay(message, line);
     }
     const local = localApprovals.get(response?.request_id);
     if (local) return local(response.subtype === 'success' && response.response?.behavior === 'allow');
     const original = approvals.get(response?.request_id);
     approvals.delete(response?.request_id);
     const answer = response?.response;
-    if (!original || response.subtype !== 'success' || !record(answer)) return toRelay(line);
+    if (!original || response.subtype !== 'success' || !record(answer)) return toRelay(message, line);
     if (answer.behavior === 'allow' && typeof original.tool_use_id === 'string') {
       explicitApprovals.set(original.tool_use_id, { tool: original.tool_name, input: original.input });
     }
@@ -729,6 +851,7 @@ export function createT3Adapter({
       }
       if (message.request?.subtype === 'mcp_set_servers') return hostMcp(message, 'servers');
       if (message.request?.subtype === 'initialize') {
+        initialized = true;
         const initialize = initializeRequest(message);
         if (Object.hasOwn(message.request, 'mcpServers')) return hostMcp(initialize, 'mcpServers');
         return toRelay(initialize);
@@ -736,6 +859,13 @@ export function createT3Adapter({
     }
     if (message.type === 'user' && !taskNotification(message)) {
       sessionId = message.session_id ?? sessionId;
+      // `initialize` registers the Windows PreToolUse hooks; a turn without them would run unchecked.
+      if (hookBridge && !probeOnly && !initialized) {
+        return enqueue(() => toHost({
+          type: 'result', subtype: 'error_during_execution', is_error: true, session_id: sessionId,
+          errors: ['The client sent a message before initialize, so the Windows PreToolUse hooks are not registered.'],
+        }));
+      }
       if (usage || turn?.ending) {
         turn.aborted = true;
         usage?.settle();

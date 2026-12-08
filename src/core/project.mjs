@@ -3,7 +3,10 @@ import path from 'node:path';
 import os from 'node:os';
 import { createHash, randomUUID } from 'node:crypto';
 
-const tools = { Bash: 'run', Edit: 'edit', Write: 'write', Read: 'read', Glob: 'list', Grep: 'search' };
+const tools = { Edit: 'edit', Write: 'write', Read: 'read', Glob: 'glob', Grep: 'grep' };
+// A path-scoped native rule governs every workspace tool that reads (or writes) the same files.
+const scopedRuleTools = { Edit: ['edit', 'write'], Write: ['write'], Read: ['read', 'grep', 'glob'], Glob: ['glob'], Grep: ['grep'] };
+const legacyWorkspaceTools = { list: 'glob', search: 'grep', media: 'read' };
 const categories = ['allow', 'ask', 'deny'];
 const maxFileBytes = 256 * 1024;
 const maxTotalBytes = 2 * 1024 * 1024;
@@ -49,29 +52,57 @@ export async function resolveProjectIdentity(cwd, { stateDir } = {}) {
   return { machineId, machine: os.hostname(), projectId, writerId, cwd: realCwd, worktreeRoot, name: path.basename(realCwd) };
 }
 
-export function migratePermissions(rawPermissions = {}) {
+// `localFileRules` is set when the front end can ask per call: path-scoped file rules are then evaluated on
+// Windows only. Otherwise the whole tool needs approval on the VPS, so that a rule is never lost.
+export function migratePermissions(rawPermissions = {}, { localFileRules = false } = {}) {
   const permissions = { allow: [], ask: [], deny: [] };
   const notices = [];
   let scopedBash = false;
   for (const category of categories) {
     for (const rule of Array.isArray(rawPermissions?.[category]) ? rawPermissions[category] : []) {
       if (typeof rule !== 'string') continue;
+      const legacy = /^mcp__windows[-_]workspace__(list|search|media)(\([\s\S]*\))?$/.exec(rule);
+      if (legacy) {
+        const mapped = `mcp__windows-workspace__${legacyWorkspaceTools[legacy[1]]}`;
+        if (legacy[2] === undefined) permissions[category].push(mapped);
+        else if (category === 'allow') notices.push(`Dropped scoped allow rule ${rule}; MCP permissions match by tool name.`);
+        else {
+          permissions.ask.push(mapped);
+          notices.push(`Scoped ${category} rule ${rule} requires approval for ${mapped}.`);
+        }
+        continue;
+      }
+      const legacyRun = /^mcp__windows[-_]workspace__run(\([\s\S]*\))?$/.exec(rule);
+      if (legacyRun) {
+        if (legacyRun[1] === undefined) permissions[category].push('Bash');
+        else {
+          scopedBash = true;
+          notices.push('Scoped Bash permission rules are evaluated on Windows.');
+        }
+        continue;
+      }
       const match = /^([A-Za-z]+)(?:\(([\s\S]*)\))?$/.exec(rule);
+      if (match?.[1] === 'Bash') {
+        if (match[2] === undefined) permissions[category].push('Bash');
+        else {
+          scopedBash = true;
+          notices.push('Scoped Bash permission rules are evaluated on Windows.');
+        }
+        continue;
+      }
       if (!match || !Object.hasOwn(tools, match[1])) { permissions[category].push(rule); continue; }
       const mapped = `mcp__windows-workspace__${tools[match[1]]}`;
       if (match[2] === undefined) permissions[category].push(mapped);
-      else if (match[1] === 'Bash') {
-        scopedBash = true;
-        notices.push('Scoped Bash permission rules are evaluated on Windows.');
-      }
       else if (category === 'allow') notices.push(`Dropped scoped allow rule ${rule}; MCP permissions match by tool name.`);
+      else if (localFileRules) notices.push(`Scoped ${category} rule ${rule} is evaluated on Windows.`);
       else {
-        permissions.ask.push(mapped);
-        notices.push(`Scoped ${category} rule ${rule} requires approval for ${mapped}.`);
+        const governed = scopedRuleTools[match[1]].map(name => `mcp__windows-workspace__${name}`);
+        permissions.ask.push(...governed);
+        notices.push(`Scoped ${category} rule ${rule} requires approval for ${governed.join(', ')}.`);
       }
     }
   }
-  if (scopedBash) permissions.ask.push('mcp__windows-workspace__run');
+  if (scopedBash) permissions.ask.push('Bash');
   for (const category of categories) permissions[category] = [...new Set(permissions[category])];
   return { permissions, notices };
 }
@@ -99,6 +130,7 @@ function frontmatter(text) {
   let blockKey;
   let blockStyle;
   for (const line of lines.slice(1, end)) {
+    if (blockKey && !line.trim()) continue;
     if (blockKey && /^\s+/.test(line)) {
       attributes[blockKey] += (attributes[blockKey] ? (blockStyle === '>' ? ' ' : '\n') : '') + line.trim();
       continue;
@@ -112,7 +144,9 @@ function frontmatter(text) {
     const [, key, rest = ''] = match;
     const value = rest.trim();
     listKey = undefined;
-    if (value === '>' || value === '|') { blockKey = key; blockStyle = value; attributes[key] = ''; }
+    // Block scalar header: > or | with optional chomping (+/-) and indentation indicators.
+    const block = /^([>|])(?:[+-]\d?|\d[+-]?)?(?:\s+#.*)?$/.exec(value);
+    if (block) { blockKey = key; blockStyle = block[1]; attributes[key] = ''; }
     else if (!value) { attributes[key] = []; listKey = key; }
     else if (value.startsWith('[') && value.endsWith(']')) {
       attributes[key] = value.slice(1, -1).split(/,(?=(?:[^"']*["'][^"']*["'])*[^"']*$)/).map(parseScalar).filter(v => v !== '');
@@ -244,7 +278,12 @@ export async function loadProjectSnapshot(cwd, { homeDir = os.homedir(), rulesOn
     for (const entry of skillDirs.sort((a, b) => a.name.localeCompare(b.name))) {
       if (entry.isDirectory() || entry.isSymbolicLink()) {
         const file = path.join(claude, 'skills', entry.name, 'SKILL.md');
-        if (await exists(file)) await catalog(file, 'skill', skills);
+        // A dangling or unreadable link (junction, symlink) must not stop the whole session.
+        const present = await exists(file).catch(error => {
+          notices.push(`Skipped unreadable skill ${file} (${error.code ?? 'error'}).`);
+          return false;
+        });
+        if (present) await catalog(file, 'skill', skills);
       }
     }
     for (const file of await markdownFiles(path.join(claude, 'commands'))) await catalog(file, 'command', commands);

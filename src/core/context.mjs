@@ -4,7 +4,7 @@ import { loadDirectoryRules, loadProjectSnapshot } from './project.mjs';
 import { globToRegExp, resolvePath } from './workspace.mjs';
 
 const normalizePrompt = text => text.replaceAll('\r\n', '\n').trimEnd();
-const workspaceFileTool = /^mcp__windows[-_]workspace__(read|edit|write|media)$/;
+const workspaceFileTool = /^mcp__windows[-_]workspace__(read|edit|write)$/;
 
 export function joinPromptSections(sections) {
   return [...new Set(sections.filter(section => section?.trim()).map(normalizePrompt))].join('\n\n');
@@ -65,9 +65,11 @@ function contextOutput(event, text) {
   return text ? { hookSpecificOutput: { hookEventName: event, additionalContext: text } } : {};
 }
 
-export function createProjectRuleContext({ cwd, homeDir, snapshot, onNotice = () => {} }) {
+// `resumed`: the conversation history already carries the global rules injected when the session
+// first started, so a --resume process must not inject them a second time.
+export function createProjectRuleContext({ cwd, homeDir, snapshot, resumed = false, onNotice = () => {} }) {
   let rules = snapshot.rules;
-  let started = false;
+  let started = resumed;
   const directories = new Map();
   const loaded = new Map();
   const toolMessages = new Map();
@@ -83,10 +85,20 @@ export function createProjectRuleContext({ cwd, homeDir, snapshot, onNotice = ()
     return directories.get(dir);
   }
 
+  // The project root can be spelled through a junction, a short 8.3 name or a symlink; a path is inside the
+  // project when it lies under either the given root or that root's real path.
+  let realCwd;
+  async function rootOf(file) {
+    if (relativeTo(cwd, file) !== null) return cwd;
+    realCwd ??= await fs.realpath(cwd).catch(() => cwd);
+    return relativeTo(realCwd, file) === null ? null : realCwd;
+  }
+
   async function applicableRules(file) {
-    if (relativeTo(cwd, file) === null) return [];
+    const root = await rootOf(file);
+    if (root === null) return [];
     const ancestors = [];
-    for (let dir = path.dirname(file); relativeTo(cwd, dir); dir = path.dirname(dir)) ancestors.unshift(dir);
+    for (let dir = path.dirname(file); relativeTo(root, dir); dir = path.dirname(dir)) ancestors.unshift(dir);
     const nested = await Promise.all(ancestors.map(directoryRules));
     return [...rules.filter(rule => rule.pathFilters.length), ...nested.flat()].filter(rule => matchesRule(rule, file));
   }
@@ -125,11 +137,34 @@ export function createProjectRuleContext({ cwd, homeDir, snapshot, onNotice = ()
     async beforeTool(input) {
       const kind = workspaceFileTool.exec(input.tool_name)?.[1];
       if (!kind) return {};
-      let requested;
-      try { requested = resolvePath(cwd, input.tool_input?.path); }
-      catch { return {}; } // The workspace tool reports its usual validation error.
-      const file = await resolveRuleTarget(requested);
-      const matching = await applicableRules(file);
+      const rawPaths = [];
+      const single = kind === 'read' ? (input.tool_input?.file_path ?? input.tool_input?.path) : input.tool_input?.path;
+      if (typeof single === 'string' && single.trim()) rawPaths.push(single);
+      if (kind === 'read' && Array.isArray(input.tool_input?.files)) {
+        for (const item of input.tool_input.files) {
+          if (typeof item?.path === 'string' && item.path.trim()) rawPaths.push(item.path);
+        }
+      }
+      if (!rawPaths.length) return {};
+      const matching = [];
+      const seenRule = new Set();
+      for (const candidate of rawPaths) {
+        let requested;
+        try { requested = resolvePath(cwd, candidate); }
+        catch { continue; }
+        // The project root may be spelled through a junction, a short 8.3 name or a symlink, so rules are matched
+        // against both the requested path and its real path; the first form that lies under the root applies.
+        const file = await resolveRuleTarget(requested);
+        for (const target of new Set([requested, file])) {
+          for (const rule of await applicableRules(target)) {
+            const key = rule.path + '\0' + rule.scope;
+            if (!seenRule.has(key)) {
+              seenRule.add(key);
+              matching.push(rule);
+            }
+          }
+        }
+      }
       if (!matching.length) return {};
       const context = toolMessages.get(input.tool_use_id);
       const scope = context?.scope ?? input.agent_id ?? '';
@@ -162,38 +197,78 @@ export function createProjectRuleContext({ cwd, homeDir, snapshot, onNotice = ()
   };
 }
 
+const maxCatalogDescription = 160;
+
+function catalogDescription(value) {
+  if (typeof value !== 'string') return '';
+  const chars = [...value.replace(/\s+/g, ' ').trim()];
+  return chars.length > maxCatalogDescription ? chars.slice(0, maxCatalogDescription - 1).join('').trimEnd() + '…' : chars.join('');
+}
+
 function catalogSections({ skills = [], commands = [], agents = [] }) {
   return [
-    ['Skills', 'When a task matches a skill, read its file with windows-workspace read and follow it. Paths it mentions are relative to its folder.', skills],
+    ['Skills', 'When a task matches a skill, read its file and follow it; paths inside are relative to its folder.', skills],
     ['Commands', 'Prompt templates the user can invoke as /name.', commands],
     ['Agents', 'Role descriptions; read the file before taking on or delegating that role.', agents],
   ].filter(([, , entries]) => entries.length).map(([label, usage, entries]) => [
     `# ${label} on the Windows machine`, usage,
-    ...entries.map(item => `- ${item.name}${item.description ? `: ${item.description}` : ''} (${item.path})`),
+    ...entries.map(item => {
+      const description = catalogDescription(item.description);
+      return `- ${item.name}${description ? `: ${description}` : ''} (${item.path})`;
+    }),
   ].join('\n'));
 }
 
+function toGitBashPath(winPath) {
+  const drive = /^([A-Za-z]):[\\/](.*)$/.exec(winPath);
+  if (!drive) return winPath.replaceAll('\\', '/');
+  return `/${drive[1].toLowerCase()}/${drive[2].replaceAll('\\', '/')}`;
+}
+
+// The alias RemoteCommand does not change directory, and PreToolUse (bash-policy) already rejects
+// malformed ssh commands with the exact syntax, so the prompt only carries the shape and the cwd.
+function terminalPromptLines(cwd, terminal, allowVpsBash) {
+  const shells = Array.isArray(terminal?.shells) ? terminal.shells : [];
+  if (!shells.length) {
+    return [allowVpsBash
+      ? 'No Windows shell is attached; native Bash runs on the Linux VPS.'
+      : 'No Windows shell is attached; use the file tools only.'];
+  }
+  const hasBash = shells.includes('bash');
+  const psPath = String(cwd).replaceAll("'", "''");
+  const shPath = toGitBashPath(String(cwd)).replaceAll("'", "'\\''");
+  return [
+    "Windows shell: native Bash with a quoted heredoc and no ssh flags, `ssh device-pwsh <<'PS' ... PS` (PowerShell 7)"
+      + (hasBash ? " or `ssh device-bash <<'SH' ... SH` (Git Bash)." : '.'),
+    `Start scripts with \`$ErrorActionPreference='Stop'; Set-Location -LiteralPath '${psPath}'\`` + (hasBash ? ` or \`cd '${shPath}'\`.` : '.'),
+    'A failing native program does not stop a PowerShell script: check `$LASTEXITCODE` after the ones that matter.',
+    'The heredoc is the script, so a command that reads stdin needs `$null | cmd`'
+      + (hasBash ? ' in PowerShell or `cmd < /dev/null` in Git Bash. In Git Bash write `//c` for `/c`.' : '.'),
+    ...(allowVpsBash ? ['Copy files between this VPS and Windows with `scp` to host `device` and full Windows paths, '
+      + 'e.g. `scp "device:C:/dir/file" /tmp/file` or the reverse. Process large files on Windows instead of moving them.'] : []),
+    'Processes started from the shell are killed when the command ends. To keep one running, call '
+      + "`Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{CommandLine='conhost.exe --headless <program> <args>'}`; "
+      + 'without `conhost.exe --headless` a window pops up on the user\'s screen.',
+    allowVpsBash
+      ? 'Native Bash and Read work on this Linux VPS, which holds no project files: use them for copied files, '
+        + 'saved tool output and cleanup, and remove what you put there.'
+      : 'Work only on Windows: the Linux VPS holds no project files, Bash is only for `ssh device-*`, and files are not copied here. '
+        + 'Native Read only opens this session\'s saved tool output and task logs.',
+  ];
+}
+
 export function buildSessionContext({
-  project, snapshot = {}, directMedia = false, preferredFileMcp, disabledWorkspaceTools = [],
+  project, snapshot = {}, preferredFileMcp, disabledWorkspaceTools = [], workspaceTools,
+  terminal = { shells: ['pwsh'] }, allowVpsBash = false,
 }) {
   const disabled = new Set(Array.isArray(disabledWorkspaceTools) ? disabledWorkspaceTools : []);
-  const fileMcp = typeof preferredFileMcp === 'string' && preferredFileMcp.trim() ? preferredFileMcp.trim() : '';
-  const hasWorkspaceRead = !disabled.has('read');
-  const hasWorkspaceMedia = !disabled.has('media');
+  const enabled = workspaceTools ?? ['read', 'grep', 'glob', 'edit', 'write'].filter(name => !disabled.has(name));
+  const fileTools = enabled.length ? `mcp__windows-workspace__${enabled.join('/')}` : '';
   return {
     bridgePrompt: [
-      `The project workspace is on Windows at ${project.cwd}.`,
-      ...(fileMcp ? [`Prefer the local ${fileMcp} MCP server (mcp__${fileMcp}__*) for reading, searching, listing, and editing Windows project files.`] : []),
-      hasWorkspaceRead
-        ? (directMedia ? 'Read text files with mcp__windows-workspace__read. Use the windows-workspace MCP tools for project files and commands.'
-          : 'Use the windows-workspace MCP tools for project files and commands.')
-        : 'Use the configured local MCP tools for project files and windows-workspace run for Windows commands.',
-      'Relative paths resolve from the project workspace. Run scripts in PowerShell.',
-      ...(hasWorkspaceMedia ? [
-        directMedia ? 'Inspect Windows images and PDFs with mcp__windows-workspace__media.'
-          : 'For a Windows image or PDF, call windows-workspace media, then use Read on the returned path.',
-      ] : []),
-      'Link project files using their absolute Windows paths.',
+      `Project workspace (Windows): ${project.cwd}; relative paths resolve there.`,
+      ...(fileTools ? [`For any Windows file, including temp files, images and PDFs, use ${fileTools}; they act on Windows directly.`] : []),
+      ...terminalPromptLines(project.cwd, terminal, allowVpsBash),
     ].join('\n'),
     appendSystemPrompt: joinPromptSections(catalogSections(snapshot)),
     standaloneRules: joinPromptSections(ruleSections(globalRules(snapshot.rules ?? []))),

@@ -1,11 +1,22 @@
 import { execFile, spawn } from 'node:child_process';
+import { existsSync } from 'node:fs';
 import path from 'node:path';
 import { promisify } from 'node:util';
 
 const exec = promisify(execFile);
 const quote = argument => `"${String(argument).replace(/(\\*)"/g, '$1$1\\"').replace(/(\\+)$/, '$1$1')}"`;
 
+export function buildWindowsDetachedSpec(nodePath, args, { windir = process.env.WINDIR ?? 'C:\\Windows', hasConhost } = {}) {
+  const conhost = path.join(windir, 'System32', 'conhost.exe');
+  const useConhost = hasConhost ?? existsSync(conhost);
+  const workerCommandLine = [nodePath, ...args].map(quote).join(' ');
+  return useConhost
+    ? { fileName: conhost, argumentsLine: `--headless ${workerCommandLine}`, commandLine: `${quote(conhost)} --headless ${workerCommandLine}` }
+    : { fileName: nodePath, argumentsLine: args.map(quote).join(' '), commandLine: workerCommandLine };
+}
+
 // As in the v1 SSH mux, start Windows workers outside the launcher's Job Object.
+// Wrap with conhost.exe --headless so Windows 11 default Windows Terminal never pops a blank tab.
 // Only Node and the worker entry point are launched here. Work requests use files or pipes.
 export async function launchDetachedNode(args, { cwd, env = process.env } = {}) {
   if (process.platform !== 'win32') {
@@ -14,9 +25,9 @@ export async function launchDetachedNode(args, { cwd, env = process.env } = {}) 
     child.unref();
     return;
   }
-  const commandLine = [process.execPath, ...args].map(quote).join(' ');
-  const argumentsLine = args.map(quote).join(' ');
-  const windowsPowerShell = path.join(process.env.WINDIR ?? 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+  const windir = env.WINDIR ?? process.env.WINDIR ?? 'C:\\Windows';
+  const { fileName, argumentsLine, commandLine } = buildWindowsDetachedSpec(process.execPath, args, { windir });
+  const windowsPowerShell = path.join(windir, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
   const script = `
     $ErrorActionPreference = 'Stop'
     $launched = $false
@@ -31,7 +42,7 @@ export async function launchDetachedNode(args, { cwd, env = process.env } = {}) 
     } catch {}
     if (!$launched) {
       $startup = New-Object System.Diagnostics.ProcessStartInfo
-      $startup.FileName = $env:CVPS_WORKER_NODE
+      $startup.FileName = $env:CVPS_WORKER_FILE
       $startup.Arguments = $env:CVPS_WORKER_ARGUMENTS
       $startup.WorkingDirectory = $env:CVPS_WORKER_CWD
       $startup.UseShellExecute = $true
@@ -41,7 +52,7 @@ export async function launchDetachedNode(args, { cwd, env = process.env } = {}) 
   `;
   await exec(windowsPowerShell, ['-NoProfile', '-NonInteractive', '-Command', script], {
     cwd, windowsHide: true, timeout: 10000, env: {
-      ...env, CVPS_WORKER_NODE: process.execPath, CVPS_WORKER_CWD: cwd ?? process.cwd(),
+      ...env, CVPS_WORKER_FILE: fileName, CVPS_WORKER_CWD: cwd ?? process.cwd(),
       CVPS_WORKER_COMMAND_LINE: commandLine, CVPS_WORKER_ARGUMENTS: argumentsLine,
     },
   });

@@ -15,7 +15,7 @@ import { JsonWriter, readJsonLines } from '../shared/mux-streams.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const PROTOCOL = 2;
-const BUILD = 'ssh-mux-v2';
+const BUILD = 'ssh-mux-v2-route';
 const DEFAULT_IDLE_MS = 10 * 60 * 1000;
 const DEFAULT_CONNECT_TIMEOUT_MS = 15_000;
 const DEFAULT_COOLDOWN_MS = 60_000;
@@ -54,6 +54,7 @@ export function isSshMuxEnabled(config = null, env = process.env) {
 export function muxKeyForConfig(config = {}) {
   const routesSig = JSON.stringify(config.sshRoutes ?? null);
   const raw = [
+    BUILD,
     os.homedir().toLowerCase(),
     here.toLowerCase(),
     String(config.sshHost ?? ''),
@@ -219,6 +220,7 @@ async function defaultSpawnUpstream(config) {
   void child.closed.then(result => listeners.onClose?.(`SSH mux upstream exited (${result.category ?? result.code})`));
   return {
     child, reader, writer: new JsonWriter(child.stdin, { onError: () => child.kill() }),
+    route: child.route,
     routeName: typeof child.route === 'string' ? child.route : child.route?.name ?? child.route?.host,
     setHandlers(onFrame, onClose) { listeners.onFrame = onFrame; listeners.onClose = onClose; },
   };
@@ -431,7 +433,7 @@ export async function startMuxServer({
             socket.end();
             return;
           }
-          writeJsonLine(socket, { ok: true, id: channelId, route: conn.routeName ?? null });
+          writeJsonLine(socket, { ok: true, id: channelId, route: conn.route ?? null });
           return;
         }
         writeJsonLine(socket, { ok: false, notDispatched: true, error: `Unsupported SSH mux action: ${msg.action}` });

@@ -1,0 +1,27 @@
+t3-claude-vps
+
+This repository includes code adapted from CC Desk Tunnel
+(https://github.com/sun168567/cc-desk-tunnel, commit 479f0ee),
+licensed under the Apache License, Version 2.0 (full text in LICENSE-APACHE-2.0):
+
+  CC Desk Tunnel
+  Copyright 2026 The CC Desk Tunnel authors
+
+Each adapted source file keeps a header naming its origin and license.
+Adapted components:
+- src/core/git-bash.mjs
+- src/core/prepare-ssh.ps1
+- src/core/component-host.ps1
+- src/core/windows-ssh.mjs
+- The loopback ssh_config fixed RemoteCommand heredoc layout in src/remote/relay.mjs
+
+External software invoked at runtime (not bundled in this repository; each remains
+under its own license):
+- fastctx (MIT OR Apache-2.0) — invoked locally via `fastctx serve` for read/grep/glob.
+- Win32-OpenSSH (https://github.com/PowerShell/Win32-OpenSSH, BSD-style licenses).
+- PowerShell 7 (https://github.com/PowerShell/PowerShell, MIT License).
+- Git for Windows / Git Bash (GPLv2 and component licenses).
+- Claude Code (Anthropic) — installed on the remote Linux host under Anthropic's terms.
+
+This project is an independent work and is not affiliated with, endorsed by, or
+sponsored by Anthropic. "Claude" and "Claude Code" are trademarks of Anthropic.

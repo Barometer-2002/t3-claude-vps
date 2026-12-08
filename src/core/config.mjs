@@ -48,8 +48,12 @@ export async function loadBridgeConfig({
       remoteClaude: raw.remoteClaude ?? raw.remoteClaudeExecutable ?? 'claude',
       remoteWorkspaceRoot: raw.remoteWorkspaceRoot ?? raw.workspaceRoot,
       sshPath: raw.sshPath ?? raw.sshExecutable,
-      scpPath: raw.scpPath ?? raw.scpExecutable,
-      sftpPath: raw.sftpPath ?? raw.sftpExecutable,
+      fastctxPath: raw.fastctxPath,
+      opensshDir: raw.opensshDir,
+      pwshExecutable: raw.pwshExecutable,
+      enableTerminal: raw.enableTerminal,
+      allowVpsBash: raw.allowVpsBash === true,
+      allowUnsafeChatTerminal: raw.allowUnsafeChatTerminal === true,
       allowedWorkspaceTools: normalizeStringArray(raw.allowedWorkspaceTools, 'allowedWorkspaceTools'),
       disabledWorkspaceTools: normalizeStringArray(raw.disabledWorkspaceTools, 'disabledWorkspaceTools'),
       forwards: normalizeStringArray(raw.forwards, 'forwards'),
@@ -60,7 +64,10 @@ export async function loadBridgeConfig({
     if (config.preferredFileMcp !== undefined && (typeof config.preferredFileMcp !== 'string' || !/^[a-zA-Z0-9_-]+$/.test(config.preferredFileMcp))) {
       throw new Error('Invalid bridge config field: preferredFileMcp');
     }
-    for (const key of ['remoteRoot', 'remoteNode', 'remoteClaude', 'remoteWorkspaceRoot', 'remoteRelay', 'scpPath', 'sftpPath']) {
+    if (config.enableTerminal !== undefined && typeof config.enableTerminal !== 'boolean') {
+      throw new Error('Invalid bridge config field: enableTerminal');
+    }
+    for (const key of ['remoteRoot', 'remoteNode', 'remoteClaude', 'remoteWorkspaceRoot', 'remoteRelay', 'fastctxPath', 'opensshDir', 'pwshExecutable']) {
       if (config[key] !== undefined && (typeof config[key] !== 'string' || !config[key] || /[\0\r\n]/.test(config[key]))) {
         throw new Error(`Invalid bridge config field: ${key}`);
       }

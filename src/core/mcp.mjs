@@ -5,7 +5,6 @@ import path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { createFrameWriter, readFrames, ErrorCode, MAX_FRAME_BYTES } from '../shared/wire.mjs';
 import { WORKSPACE_TOOL_DEFS } from './workspace.mjs';
-import { RUNNER_TOOL_DEFS } from './runner.mjs';
 
 export const WORKSPACE_SERVER_NAME = 'windows-workspace';
 const MCP_VERSION = '2025-11-25';
@@ -18,8 +17,67 @@ const notification = (method, params) => ({ jsonrpc: '2.0', method, ...(params &
 const record = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 const stringMap = value => record(value) && Object.values(value).every(item => typeof item === 'string');
 
+const BUILTIN_FRAME_HEADROOM = 64 * 1024;
+const LEGACY_WORKSPACE_TOOL_MAP = { list: 'glob', search: 'grep', media: 'read' };
+const SHADOWED_EXTERNAL_TOOL_PATTERNS = [
+  /^fastctx__(?:read|grep|glob|replace|run|run_background|job_output|job_kill|job_list)$/i,
+  /^terminator__(?:read_file|write_file|edit_file|glob_files|grep_files|run_command)$/i,
+  /^run_code$/i,
+];
+
 export function isReservedWorkspaceServerName(name) {
   return typeof name === 'string' && /^windows[-_]workspace$/i.test(name);
+}
+
+export function isReservedFastctxServerName(name) {
+  return typeof name === 'string' && /^fastctx$/i.test(name);
+}
+
+export function isShadowedExternalTool(serverName, toolName) {
+  if (typeof toolName !== 'string' || !toolName) return false;
+  if (isReservedFastctxServerName(serverName)) return true;
+  return SHADOWED_EXTERNAL_TOOL_PATTERNS.some(pattern => pattern.test(toolName));
+}
+
+const ALWAYS_LOAD_META = 'anthropic/alwaysLoad';
+
+function withoutAlwaysLoad(tool) {
+  if (!record(tool?._meta) || !Object.hasOwn(tool._meta, ALWAYS_LOAD_META)) return tool;
+  const { [ALWAYS_LOAD_META]: _declared, ...meta } = tool._meta;
+  const { _meta, ...rest } = tool;
+  return Object.keys(meta).length ? { ...rest, _meta: meta } : rest;
+}
+
+export function filterExternalToolsList(serverName, result, serverConfig) {
+  if (!Array.isArray(result?.tools)) return result;
+  const filtered = result.tools.filter(item =>
+    !isShadowedExternalTool(serverName, item?.name) && isToolPermitted(serverConfig, item?.name),
+  );
+  return filtered.length === result.tools.length ? result : { ...result, tools: filtered };
+}
+
+// Servers the user configured on Windows are discovered on demand (ToolSearch) unless their config
+// says `alwaysLoad: true`; a tool's own anthropic/alwaysLoad hint does not keep its schema resident.
+export function deferToolLoading(result, serverConfig) {
+  if (!Array.isArray(result?.tools) || serverConfig?.alwaysLoad === true) return result;
+  const tools = result.tools.map(withoutAlwaysLoad);
+  return tools.some((tool, index) => tool !== result.tools[index]) ? { ...result, tools } : result;
+}
+
+// The T3 host's own server keeps its hints (request_secret, send_to_user are deliberately resident).
+const T3_HOST_SERVER = /^t3[-_]code$/i;
+
+export function externalToolsListResult(serverName, result, serverConfig) {
+  const filtered = filterExternalToolsList(serverName, result, serverConfig);
+  return T3_HOST_SERVER.test(serverName) ? filtered : deferToolLoading(filtered, serverConfig);
+}
+
+function normalizeWorkspaceToolList(list) {
+  if (list === undefined) return undefined;
+  if (!Array.isArray(list)) return list;
+  return [...new Set(list.map(item => typeof item === 'string'
+    ? (LEGACY_WORKSPACE_TOOL_MAP[item.trim()] ?? item.trim())
+    : item))];
 }
 
 function toolLoading(config) {
@@ -98,7 +156,8 @@ function configuredServers(layers) {
   for (const [source, layer] of layers) {
     const entries = layer instanceof Map ? layer : Object.entries(record(layer) ? layer : {});
     for (const [name, config] of entries) {
-      if (typeof name !== 'string' || !/^[a-zA-Z0-9_-]{1,64}$/.test(name) || isReservedWorkspaceServerName(name)) {
+      if (typeof name !== 'string' || !/^[a-zA-Z0-9_-]{1,64}$/.test(name)
+          || isReservedWorkspaceServerName(name) || isReservedFastctxServerName(name)) {
         skipped.push({ name: typeof name === 'string' ? name : '', source, reason: 'invalid-or-reserved-name' });
       } else if (config === null || config?.disabled === true) {
         servers.delete(name);
@@ -136,14 +195,28 @@ export function loadLocalMcpServers({ homeDir = homedir(), cwd = process.cwd(), 
   const project = Object.entries(record(claude.projects) ? claude.projects : {})
     .find(([directory]) => projectKey(directory) === key)?.[1];
   const override = read(overrideFile ?? path.join(homeDir, '.claude-vps', 'mcp-servers.json'), 'override');
+  // A repository's `.mcp.json` can start any local command, so, as in Claude Code, a server from it runs only
+  // after the user approved it. Approvals are read from user-level files, never from the repository itself.
+  const approvals = [project, read(path.join(homeDir, '.claude', 'settings.json'), 'settings')];
+  const listed = key => new Set(approvals.flatMap(value => (Array.isArray(value?.[key]) ? value[key] : [])));
+  const approveAll = approvals.some(value => value?.enableAllProjectMcpServers === true);
+  const enabled = listed('enabledMcpjsonServers');
+  const disabled = listed('disabledMcpjsonServers');
+  const declared = Object.hasOwn(projectFile, 'mcpServers') ? projectFile.mcpServers : projectFile;
+  const approved = {};
+  const unapproved = [];
+  for (const [name, config] of Object.entries(record(declared) ? declared : {})) {
+    if (!disabled.has(name) && (approveAll || enabled.has(name))) approved[name] = config;
+    else unapproved.push({ name, source: 'project-mcp', reason: 'not-approved' });
+  }
   const { servers, skipped } = configuredServers([
     ['global', claude.mcpServers],
-    ['project-mcp', Object.hasOwn(projectFile, 'mcpServers') ? projectFile.mcpServers : projectFile],
+    ['project-mcp', approved],
     ['project', project?.mcpServers],
     ['override', Object.hasOwn(override, 'mcpServers') ? override.mcpServers : override],
     ['host', hostServers],
   ]);
-  return { servers: Object.fromEntries(servers), skipped: [...fileIssues, ...skipped] };
+  return { servers: Object.fromEntries(servers), skipped: [...fileIssues, ...unapproved, ...skipped] };
 }
 
 function untilAbort(promise, signal) {
@@ -355,22 +428,23 @@ function createExternalClient(config, discoveryTimeoutMs) {
 }
 
 export function createMcpRouter({
-  workspace, runner, externalServers = {}, discoveryTimeoutMs = 4000, callTimeoutMs = 120000,
+  workspace, externalServers = {}, discoveryTimeoutMs = 4000, callTimeoutMs = 120000,
   allowedWorkspaceTools, disabledWorkspaceTools,
 }) {
   for (const [key, value] of Object.entries({ discoveryTimeoutMs, callTimeoutMs })) {
     if (!Number.isInteger(value) || value < 1 || value > 2 ** 31 - 1) throw new RangeError(`Invalid ${key}`);
   }
-  const workspaceFilter = toolFilter({ allowedTools: allowedWorkspaceTools, disabledTools: disabledWorkspaceTools });
+  const workspaceFilter = toolFilter({
+    allowedTools: normalizeWorkspaceToolList(allowedWorkspaceTools),
+    disabledTools: normalizeWorkspaceToolList(disabledWorkspaceTools),
+  });
   if (workspaceFilter === null) throw new RangeError('Invalid workspace tool filter');
   const tools = new Map();
-  for (const [owner, definitions] of [[workspace, WORKSPACE_TOOL_DEFS], [runner, RUNNER_TOOL_DEFS]]) {
-    for (const { uiKind, ...definition } of owner?.tools ?? definitions) {
-      if (!isToolPermitted(workspaceFilter, definition.name)) continue;
-      tools.set(definition.name, { owner, definition, uiKind });
-    }
+  for (const { uiKind, ...definition } of workspace?.tools ?? WORKSPACE_TOOL_DEFS) {
+    if (!isToolPermitted(workspaceFilter, definition.name)) continue;
+    tools.set(definition.name, { owner: workspace, definition, uiKind });
   }
-  const coreTools = new Set(['read', 'list', 'search', 'edit', 'write', 'run']);
+  const coreTools = new Set(['read', 'grep', 'glob', 'edit', 'write']);
   const advertised = [...tools.values()].map(({ definition }) => coreTools.has(definition.name) ? {
     ...definition, _meta: { ...definition._meta, 'anthropic/alwaysLoad': true },
   } : definition);
@@ -434,17 +508,36 @@ export function createMcpRouter({
       toolUseId, sessionId: ctx.sessionId, signal,
       isSubToolAllowed: name => isToolPermitted(workspaceFilter, name),
     });
-    const { modelResult, modelMedia = [], uiEvent } = await untilAbort(work, signal);
+    const { modelResult, modelMedia = [], modelContent, isError = false, uiEvent } = await untilAbort(work, signal);
     signal.throwIfAborted();
-    const text = typeof modelResult === 'string' ? modelResult : JSON.stringify(modelResult ?? null);
+    const content = Array.isArray(modelContent) && modelContent.length
+      ? modelContent
+      : [{ type: 'text', text: typeof modelResult === 'string' ? modelResult : JSON.stringify(modelResult ?? null) }, ...modelMedia];
+    const reply = rpc(id, { content, ...(isError && { isError: true }) });
+    const serializedFrameBytes = Buffer.byteLength(JSON.stringify({
+      type: 'claude_in',
+      line: JSON.stringify({ type: 'control_response', response: { subtype: 'success', request_id: 'r', response: { mcp_response: reply } } }),
+    }));
+    if (serializedFrameBytes > MAX_FRAME_BYTES - BUILTIN_FRAME_HEADROOM) {
+      const hasImage = content.some(block => block?.type === 'image');
+      const hint = hasImage
+        ? 'For a single image, downscale or compress it first; for PDFs, request fewer pages.'
+        : 'Request fewer lines or fewer batch files and retry.';
+      return rpcError(
+        id, -32602,
+        `Workspace tool ${params.name} response exceeds the ${Math.floor(MAX_FRAME_BYTES / (1024 * 1024))} MiB bridge frame budget. ${hint}`,
+        { code: ErrorCode.INVALID_ARGUMENT },
+      );
+    }
     if (toolUseId) uiEvents.set(toolUseId, uiEvent);
-    return rpc(id, { content: [{ type: 'text', text }, ...modelMedia] });
+    return reply;
   }
 
   async function external(name, message, signal) {
     const serverConfig = servers.get(name);
-    if (message.method === 'tools/call' && !isToolPermitted(serverConfig, message.params?.name)) {
-      return rpcError(message.id, -32602, `MCP tool ${message.params?.name} is disabled by configuration`, { code: ErrorCode.INVALID_ARGUMENT });
+    if (message.method === 'tools/call'
+        && (isShadowedExternalTool(name, message.params?.name) || !isToolPermitted(serverConfig, message.params?.name))) {
+      return rpcError(message.id, -32602, `MCP tool ${message.params?.name} is disabled by bridge policy or configuration`, { code: ErrorCode.INVALID_ARGUMENT });
     }
     let client = clients.get(name);
     if (!client || client.closed) {
@@ -461,9 +554,7 @@ export function createMcpRouter({
     }
     let result = reply.result;
     if (message.method === 'tools/list') {
-      if (Array.isArray(result?.tools) && (Array.isArray(serverConfig?.allowedTools) || Array.isArray(serverConfig?.disabledTools))) {
-        result = { ...result, tools: result.tools.filter(item => isToolPermitted(serverConfig, item?.name)) };
-      }
+      result = externalToolsListResult(name, result, serverConfig);
       const previous = message.params?.cursor === undefined ? undefined : toolAnnotations.get(client);
       toolAnnotations.set(client, rememberMcpToolAnnotations(previous, result));
     }
@@ -522,13 +613,10 @@ export function createMcpRouter({
     uiEvents.clear();
   }
 
-  function cancelAll(reason) {
-    cancelRequests(undefined, { preserveJob: true });
-    return runner?.cancelAll?.(reason);
+  function cancelAll() {
+    cancelRequests();
   }
 
-  // An interrupt stops the calls Claude is waiting on, as Esc does natively. Jobs already
-  // returned to the model as background work continue independently.
   function cancelInFlight() {
     cancelRequests();
   }
@@ -539,8 +627,8 @@ export function createMcpRouter({
       clearTurn();
       for (const client of clients.values()) closeClient(client);
       clients.clear();
-      const jobs = Promise.resolve().then(() => runner?.cancelAll?.('MCP router closed'));
-      closing.add(jobs);
+      const wsClose = Promise.resolve().then(() => workspace?.close?.());
+      closing.add(wsClose);
     }
     return Promise.all([...closing]);
   }
@@ -548,6 +636,7 @@ export function createMcpRouter({
   return {
     isOwnedServer: name => isReservedWorkspaceServerName(name) || servers.has(name),
     listOwnedServerNames: () => [WORKSPACE_SERVER_NAME, ...servers.keys()],
+    listWorkspaceToolNames: () => [...tools.keys()],
     isDiscoveredReadOnly(server, tool) {
       const client = clients.get(server);
       return client && !client.closed && toolAnnotations.get(client)?.get(tool) === true;

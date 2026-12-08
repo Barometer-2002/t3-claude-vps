@@ -10,6 +10,7 @@ import { loadBridgeConfig } from '../core/config.mjs';
 import { normalizeSshRoutes, remotePath, runSshInput, runSshOneShot } from '../core/ssh.mjs';
 import { isSshMuxEnabled, muxStatus } from '../core/ssh-mux.mjs';
 import { PROTOCOL_VERSION } from '../shared/wire.mjs';
+import { withOwnerLock } from '../core/atomic-file.mjs';
 
 const exec = promisify(execFile);
 const sourceRoot = fileURLToPath(new URL('../../', import.meta.url));
@@ -23,6 +24,7 @@ const releasePattern = /^v2-[0-9a-f-]{36}$/;
 const json = value => JSON.stringify(value, null, 2) + '\n';
 const hash = bytes => bytes === undefined ? null : createHash('sha256').update(bytes).digest('hex');
 const object = value => value && typeof value === 'object' && !Array.isArray(value);
+const deploymentRoute = Symbol('deploymentRoute');
 
 function paths({ homeDir = process.env.USERPROFILE || os.homedir(), installDir,
   t3Home = path.join(homeDir, '.t3'), settingsPath = path.join(t3Home, 'userdata', 'settings.json'),
@@ -31,6 +33,8 @@ function paths({ homeDir = process.env.USERPROFILE || os.homedir(), installDir,
   const root = path.resolve(installDir ?? path.join(bridgeHome, 'v2'));
   return {
     root, bridgeHome, settingsPath, t3Home,
+    binDir: path.join(root, 'bin'),
+    userLocalBin: path.join(homeDir, '.local', 'bin'),
     legacyPlugin: path.join(homeDir, '.codexhost', 'plugins', 'claude-vps'),
     releases: path.join(root, 'releases'), active: path.join(root, 'active.json'),
     configPath: configPath ?? path.join(root, 'config.json'),
@@ -39,6 +43,72 @@ function paths({ homeDir = process.env.USERPROFILE || os.homedir(), installDir,
     legacyBinaries: [path.join(bridgeHome, 'shim', 'claude-vps-shim.exe'),
       path.join(t3Home, 'integrations', 'claude-vps-native', 'claude-vps-shim.exe')],
   };
+}
+
+const SHIM_MARKER = 'managed-by: claude-vps';
+
+function cliShimContents(binaryPath) {
+  const winExe = binaryPath.replaceAll('%', '%%').replaceAll('"', '');
+  const posixExe = binaryPath.replaceAll('\\', '/').replaceAll("'", "'\\''");
+  return {
+    'claude-vps.cmd': [
+      '@echo off',
+      `:: ${SHIM_MARKER}`,
+      'if "%~1"=="" (',
+      `  "${winExe}" chat`,
+      ') else (',
+      `  "${winExe}" %*`,
+      ')',
+      'exit /b %ERRORLEVEL%',
+      '',
+    ].join('\r\n'),
+    'claude-vps': [
+      '#!/bin/sh',
+      `# ${SHIM_MARKER}`,
+      'if [ "$#" -eq 0 ]; then',
+      `  exec '${posixExe}' chat`,
+      'fi',
+      `exec '${posixExe}' "$@"`,
+      '',
+    ].join('\n'),
+  };
+}
+
+async function writeManagedShims(layout, binaryPath) {
+  if (/[\r\n\0]/.test(binaryPath)) throw new Error('Invalid launcher binary path');
+  const targets = [layout.binDir];
+  if (await fs.stat(layout.userLocalBin).then(stat => stat.isDirectory(), () => false)) {
+    targets.push(layout.userLocalBin);
+  }
+  const contents = cliShimContents(binaryPath);
+  const written = [];
+  for (const dir of targets) {
+    await fs.mkdir(dir, { recursive: true });
+    for (const [name, text] of Object.entries(contents)) {
+      const file = path.join(dir, name);
+      const existing = await readOptional(file);
+      if (existing !== undefined && !existing.toString('utf8').includes(SHIM_MARKER)) continue;
+      await atomicWrite(file, Buffer.from(text, 'utf8'));
+      if (process.platform !== 'win32' && !name.endsWith('.cmd')) {
+        await fs.chmod(file, 0o755).catch(() => {});
+      }
+      written.push(file);
+    }
+  }
+  return written;
+}
+
+async function removeManagedShims(layout) {
+  for (const dir of [layout.binDir, layout.userLocalBin]) {
+    for (const name of ['claude-vps.cmd', 'claude-vps']) {
+      const file = path.join(dir, name);
+      const existing = await readOptional(file);
+      if (existing !== undefined && existing.toString('utf8').includes(SHIM_MARKER)) {
+        await fs.rm(file, { force: true });
+      }
+    }
+  }
+  await fs.rmdir(layout.binDir).catch(() => {});
 }
 
 async function readOptional(file) {
@@ -63,23 +133,6 @@ async function atomicWrite(file, bytes, beforeRename) {
   } finally { await fs.rm(temp, { force: true }); }
 }
 
-async function withLock(file, operation) {
-  await fs.mkdir(path.dirname(file), { recursive: true });
-  try { await fs.mkdir(file); }
-  catch (error) {
-    if (error.code !== 'EEXIST') throw error;
-    const stat = await fs.stat(file).catch(() => null);
-    if (stat && Date.now() - stat.mtimeMs > 60_000) {
-      await fs.rm(file, { recursive: true, force: true });
-      await fs.mkdir(file);
-    } else {
-      throw new Error('Another manage operation holds the lock. Retry after it finishes.');
-    }
-  }
-  try { return await operation(); }
-  finally { await fs.rmdir(file).catch(() => {}); }
-}
-
 function validateConfig(config) {
   if (typeof config.sshHost !== 'string' || !/^[\w.:%@][\w.:%@-]*$/.test(config.sshHost)) {
     throw new Error('A valid SSH host or SSH alias is required');
@@ -95,7 +148,7 @@ function validateConfig(config) {
 
 export async function configureBridge(input, options = {}) {
   const { root, bridgeHome, legacyPlugin, configPath } = paths(options);
-  return withLock(`${configPath}.lock`, async () => {
+  return withOwnerLock(`${configPath}.lock`, async () => {
     const old = parse(await readOptional(configPath)) ?? {};
     const legacyFiles = options.legacyConfigPath ? [options.legacyConfigPath] : [
       path.join(bridgeHome, 'config.json'), path.join(bridgeHome, 'shim', 'bridge-config.json'),
@@ -123,11 +176,30 @@ export async function configureBridge(input, options = {}) {
     }
     const remoteWorkspaceRoot = input.remoteWorkspaceRoot ?? old.remoteWorkspaceRoot
       ?? (legacy && (legacy.remoteWorkspaceRoot ?? legacy.workspaceRoot ?? '~/windows-local-work'));
-    const sshHost = input.sshHost ?? old.sshHost ?? legacy?.sshHost;
-    const sshRoutes = normalizeSshRoutes(input.sshRoutes ?? old.sshRoutes ?? legacy?.sshRoutes, sshHost);
+    const previousHost = old.sshHost ?? legacy?.sshHost;
+    const sshHost = input.sshHost ?? previousHost;
+    let sshRoutes = normalizeSshRoutes(input.sshRoutes ?? old.sshRoutes ?? legacy?.sshRoutes,
+      input.sshRoutes === undefined ? previousHost ?? sshHost : sshHost);
+    if (input.sshRoutes === undefined && sshRoutes?.length && input.sshHost && sshHost !== previousHost) {
+      const hostOf = route => typeof route === 'string' ? route : route.host;
+      const primary = sshRoutes.filter(route => [previousHost, sshHost].includes(hostOf(route)));
+      const rebind = route => {
+        if (typeof route === 'string') return sshHost;
+        const proxy = route.kind === 'cloudflared' && route.proxy?.hostname === previousHost
+          ? { ...route.proxy, hostname: sshHost } : route.proxy;
+        return { ...route, host: sshHost, ...(proxy && { proxy }) };
+      };
+      sshRoutes = [
+        ...(primary.length ? primary.map(rebind) : [sshHost]),
+        ...sshRoutes.filter(route => !primary.includes(route)),
+      ];
+      sshRoutes = [...new Map(sshRoutes.map(route => [JSON.stringify(route), route])).values()];
+    }
     const sshPath = input.sshPath ?? old.sshPath ?? legacy?.sshPath ?? legacy?.sshExecutable;
     const sshMux = input.sshMux ?? old.sshMux ?? legacy?.sshMux;
+    // Start from the saved file so that settings edited by hand (fastctxPath, allowVpsBash, ...) survive.
     const config = validateConfig({
+      ...old,
       sshHost, ...(sshRoutes === undefined ? {} : { sshRoutes }), ...(sshPath === undefined ? {} : { sshPath }),
       ...(sshMux === undefined ? {} : { sshMux }),
       remoteRoot: input.remoteRoot ?? old.remoteRoot ?? '~/.claude-vps/v2',
@@ -177,7 +249,7 @@ export async function registerT3Provider(binaryPath, options = {}) {
   if (!path.isAbsolute(binaryPath)) throw new Error('Expected an absolute provider binaryPath');
   const layout = paths(options);
   const { settingsPath, rollbackPath } = layout;
-  return withLock(`${settingsPath}.claude-vps-lock`, async () => {
+  return withOwnerLock(`${settingsPath}.claude-vps-lock`, async () => {
     const { original, data } = await readSettings(settingsPath);
     const prior = data.providerInstances[instanceId];
     const oldBinary = prior?.config?.binaryPath;
@@ -197,7 +269,10 @@ export async function registerT3Provider(binaryPath, options = {}) {
     };
     const record = previous && samePath(previous.installedBinaryPath, oldBinary)
       ? { ...previous, installedBinaryPath: binaryPath }
-      : { previousBinaryPath: oldBinary ?? null, previousProvider: prior ?? null, installedBinaryPath: binaryPath };
+      : {
+        previousBinaryPath: oldBinary ?? null, previousProvider: prior ?? null,
+        installedBinaryPath: binaryPath, installedProvider: updated,
+      };
     if (prior && prior.driver !== 'claudeAgent') record.restoreFullProvider = true;
     data.providerInstances[instanceId] = updated;
     await options.beforeSettingsWrite?.();
@@ -214,9 +289,18 @@ export async function registerT3Provider(binaryPath, options = {}) {
   });
 }
 
+function restoreProviderFields(current, previous, installed, fields) {
+  if (!object(previous) || !object(installed)) return;
+  for (const field of fields) {
+    if (!isDeepStrictEqual(current[field], installed[field])) continue;
+    if (Object.hasOwn(previous, field)) current[field] = previous[field];
+    else delete current[field];
+  }
+}
+
 export async function rollbackT3Provider(options = {}) {
   const { settingsPath, rollbackPath } = paths(options);
-  return withLock(`${settingsPath}.claude-vps-lock`, async () => {
+  return withOwnerLock(`${settingsPath}.claude-vps-lock`, async () => {
     const record = parse(await readOptional(rollbackPath));
     if (!record) return { changed: false };
     const { original, data } = await readSettings(settingsPath);
@@ -231,8 +315,11 @@ export async function rollbackT3Provider(options = {}) {
     }
     if (record.restoreFullProvider || (record.previousProvider && !record.previousBinaryPath)) {
       data.providerInstances[instanceId] = record.previousProvider;
-    } else if (record.previousBinaryPath) prior.config.binaryPath = record.previousBinaryPath;
-    else delete data.providerInstances[instanceId];
+    } else if (record.previousBinaryPath) {
+      prior.config.binaryPath = record.previousBinaryPath;
+      restoreProviderFields(prior, record.previousProvider, record.installedProvider, ['displayName', 'enabled']);
+      restoreProviderFields(prior.config, record.previousProvider?.config, record.installedProvider?.config, ['enabled', 'homePath']);
+    } else delete data.providerInstances[instanceId];
     await options.beforeSettingsWrite?.();
     await atomicWrite(settingsPath, json(data), () => assertUnchanged(settingsPath, original));
     await fs.rm(rollbackPath, { force: true });
@@ -261,6 +348,9 @@ export async function buildLauncher(directory, { repoRoot = sourceRoot, nodePath
 }
 
 export async function installLocal(options = {}) {
+  if (options.withAcp && Number(process.versions.node.split('.')[0]) < 24) {
+    throw new Error('Node.js 24 or newer is required for --with-acp');
+  }
   const layout = paths(options);
   const repoRoot = options.repoRoot ?? sourceRoot;
   await fs.mkdir(layout.releases, { recursive: true });
@@ -269,10 +359,13 @@ export async function installLocal(options = {}) {
   const releaseDir = path.join(layout.releases, version);
   const acpDir = path.join(staging, 'acp');
   try {
-    const files = ['package.json', 'src/shared/wire.mjs', 'src/shared/mux-streams.mjs'];
+    const files = ['package.json', 'LICENSE', 'LICENSE-GPL-3.0', 'LICENSE-APACHE-2.0', 'NOTICE',
+      'src/shared/wire.mjs', 'src/shared/mux-streams.mjs'];
     for (const directory of ['src/cli', 'src/core', 'src/t3']) {
       for (const file of await fs.readdir(path.join(repoRoot, directory), { withFileTypes: true })) {
-        if (file.isFile() && file.name.endsWith('.mjs')) files.push(`${directory}/${file.name}`);
+        if (file.isFile() && (file.name.endsWith('.mjs') || (directory === 'src/core' && file.name.endsWith('.ps1')))) {
+          files.push(`${directory}/${file.name}`);
+        }
       }
     }
     if (options.withAcp) files.push(...acpFiles.map(file => `acp/${file}`));
@@ -294,7 +387,10 @@ export async function installLocal(options = {}) {
     await fs.rename(staging, releaseDir);
     const installed = { version, releaseDir, binaryPath: path.join(releaseDir, executable),
       ...(options.withAcp && { acpPath: path.join(releaseDir, 'acp', acpExecutable) }) };
-    if (options.activate !== false) await atomicWrite(layout.active, json(installed));
+    if (options.activate !== false) {
+      await atomicWrite(layout.active, json(installed));
+      await writeManagedShims(layout, installed.binaryPath);
+    }
     return installed;
   } finally { await fs.rm(staging, { recursive: true, force: true }); }
 }
@@ -302,7 +398,8 @@ export async function installLocal(options = {}) {
 async function installAcpDependencies(acpDir) {
   const npm = process.env.npm_execpath ?? path.join(path.dirname(process.execPath), 'node_modules', 'npm', 'bin', 'npm-cli.js');
   if (!await fs.access(npm).then(() => true, () => false)) throw new Error('npm is required for --with-acp');
-  await exec(process.execPath, [npm, 'ci', '--omit=dev', '--ignore-scripts', '--no-audit', '--no-fund'], {
+  // The optional SDK packages contain local Claude Code binaries. ACP launches the bridge shim.
+  await exec(process.execPath, [npm, 'ci', '--omit=dev', '--omit=optional', '--ignore-scripts', '--no-audit', '--no-fund'], {
     cwd: acpDir, timeout: 180000, windowsHide: true,
   });
 }
@@ -336,7 +433,7 @@ export async function deployRemote(input, options = {}) {
   try {
     health = JSON.parse(staged.stdout);
     const cliVersion = typeof health?.cliVersion === 'string' && versioning.parseClaudeVersion(health.cliVersion);
-    if (staged.code !== 0 || health?.ok !== true || cliVersion !== health.cliVersion
+    if (staged.code !== 0 || health?.ok !== true || health.version !== PROTOCOL_VERSION || cliVersion !== health.cliVersion
         || versioning.compareSemver(cliVersion, versioning.MIN_CLAUDE_VERSION) < 0) throw new Error('Invalid relay health');
   } catch (error) {
     let cleaned = false;
@@ -347,6 +444,11 @@ export async function deployRemote(input, options = {}) {
     throw new Error(`Remote health check failed. The current symlink was left intact. ${cleaned ? 'Staged release cleanup completed.' : 'Staged release cleanup is unconfirmed.'}`, { cause: error });
   }
   const target = `releases/${version}`;
+  // The previous target is read before switching, so a failed local activation can put the relay link back
+  // (restoreRemote) even when the acknowledgement of the switch itself is lost.
+  const before = await oneShot(pinned, `set -eu\n${setPaths}readlink -- "$root/current" 2>/dev/null || true\n`).catch(() => null);
+  if (before?.code !== 0) throw new Error('Remote switch was not attempted: the current release link could not be read. The staged release was retained.');
+  const restorable = { previous: before.stdout?.trim(), [deploymentRoute]: staged.route };
   const switchScript = `set -eu\n${setPaths}link="$root/.current-${version}"\ntrap 'rm -f -- "$link"' EXIT\nln -s -- '${target}' "$link"\nmv -Tf -- "$link" "$root/current"\n`;
   const switched = await oneShot(pinned, switchScript).catch(() => null);
   if (switched?.code !== 0) {
@@ -354,9 +456,26 @@ export async function deployRemote(input, options = {}) {
       `set -eu\n${setPaths}if test -L "$root/current"; then readlink -- "$root/current"; else printf '\\n'; fi`).catch(() => null);
     if (observed?.code !== 0) throw new Error('Remote switch outcome is unconfirmed. Inspect current before retrying. The staged release was retained.');
     if (observed.stdout.trim() !== target) throw new Error('Remote switch failed. Current does not point at the staged release. The staged release was retained.');
-    return { version, health, switched: true, recoveredAcknowledgement: true };
+    return { version, health, switched: true, recoveredAcknowledgement: true, ...restorable };
   }
-  return { version, health, switched: true };
+  return { version, health, switched: true, ...restorable };
+}
+
+// Puts the remote `current` link back after the local activation failed, so the installed client and the
+// relay it launches keep speaking the same protocol, and drops the release that was never used.
+export async function restoreRemote(input, deployment, options = {}) {
+  const { version, previous } = deployment ?? {};
+  if (typeof previous !== 'string' || !/^v2-[0-9a-f-]+$/.test(version ?? '')) return false;
+  if (previous && !/^releases\/v2-[0-9a-f-]+$/.test(previous)) return false;
+  const config = validateConfig({ remoteNode: 'node', remoteClaude: 'claude', ...input });
+  const relink = previous
+    ? `link="$root/.current-restore-${version}"\ntrap 'rm -f -- "$link"' EXIT\nln -s -- '${previous}' "$link"\nmv -Tf -- "$link" "$root/current"\n`
+    : 'rm -f -- "$root/current"\n';
+  const script = `set -eu\nroot=${remotePath(config.remoteRoot)}\n[ "$(readlink -- "$root/current")" = 'releases/${version}' ]\n${relink}rm -rf -- "$root/releases/${version}"\n`;
+  const route = deployment[deploymentRoute];
+  const pinned = route ? { ...config, sshRoutes: [route] } : config;
+  const result = await (options.runSshOneShot ?? runSshOneShot)(pinned, script);
+  return result?.code === 0;
 }
 
 export async function getStatus(options = {}) {
@@ -400,6 +519,36 @@ export async function diagnoseBridge(options = {}) {
     if (await readOptional(layout.configPath) === undefined) return { status: 'fail', detail: 'Run manage configure.' };
     config = await loadBridgeConfig({ configPath: layout.configPath, homeDir: path.dirname(layout.bridgeHome) });
     return { detail: { routes: config.sshRoutes?.length || 1 } };
+  });
+  await check('fastctx', async () => {
+    if (options.probeFastctx === false) return { status: 'skipped', detail: 'fastctx probe skipped.' };
+    const { probeFastctx } = await import('../core/fastctx.mjs');
+    const probed = await (options.probeFastctx ?? probeFastctx)({
+      fastctxPath: config?.fastctxPath,
+      homeDir: path.dirname(layout.bridgeHome),
+    });
+    return { status: probed?.ok ? 'pass' : 'fail', detail: { path: probed?.path, version: probed?.serverInfo?.version ?? null } };
+  });
+  await check('windowsSsh', async () => {
+    if (options.probeWindowsSsh === false || process.platform !== 'win32') {
+      return { status: 'skipped', detail: 'Windows sshd probe skipped.' };
+    }
+    const { probeWindowsSsh } = await import('../core/windows-ssh.mjs');
+    const probed = await (options.probeWindowsSsh ?? probeWindowsSsh)({
+      opensshDir: config?.opensshDir,
+      pwshExecutable: config?.pwshExecutable,
+    });
+    return {
+      status: probed?.ok ? 'pass' : 'fail',
+      detail: probed?.ok
+        ? {
+          opensshDir: probed.opensshDir,
+          hasSftpServer: probed.hasSftpServer,
+          pwshVersion: probed.pwshVersion,
+          gitBashPath: probed.gitBashPath,
+        }
+        : (probed?.error ?? 'Windows loopback sshd prerequisites check failed.'),
+    };
   });
   const probeLauncher = async (file, args) => {
     const probe = await exec(file, args, { timeout: 30000, windowsHide: true });
@@ -467,7 +616,7 @@ export async function diagnoseBridge(options = {}) {
 
 export async function uninstallBridge(options = {}) {
   const layout = paths(options);
-  return withLock(path.join(layout.root, '.manage-lock'), async () => {
+  return withOwnerLock(path.join(layout.root, '.manage-lock'), async () => {
     const rollback = await rollbackT3Provider(options);
     const { data } = await readSettings(layout.settingsPath);
     if (Object.values(data.providerInstances).some(provider => managedBinary(provider?.config?.binaryPath, layout))) {
@@ -480,6 +629,8 @@ export async function uninstallBridge(options = {}) {
     for (const release of releases.filter(name => releasePattern.test(name))) {
       await fs.rm(path.join(layout.releases, release), { recursive: true, force: true });
     }
+    await fs.rmdir(layout.releases).catch(() => {});
+    await removeManagedShims(layout);
     await fs.rm(layout.active, { force: true });
     if (options.removeConfig) await fs.rm(layout.configPath, { force: true });
     return { uninstalled: true, configRemoved: Boolean(options.removeConfig), rollback, remoteRetained: true };
@@ -498,14 +649,14 @@ export async function runManageCli([command, ...args], options = {}) {
     .map(([key, type]) => [key, { type }])) });
   switch (command) {
     case 'configure': {
-      if (!values['ssh-host']) throw new Error('configure requires --ssh-host');
+      // --ssh-host is optional once a saved or 1.x configuration provides the host.
       const config = await configureBridge({ sshHost: values['ssh-host'], remoteRoot: values['remote-root'],
         remoteNode: values['remote-node'], remoteClaude: values['remote-claude'], sshMux: values['ssh-mux'] }, options);
       return { configured: true, configPath: paths(options).configPath, machineId: config.machineId };
     }
     case 'install': {
       const layout = paths(options);
-      return withLock(path.join(layout.root, '.manage-lock'), async () => {
+      return withOwnerLock(path.join(layout.root, '.manage-lock'), async () => {
         const config = parse(await readOptional(layout.configPath));
         if (!config) throw new Error('Run configure before install');
         const local = await installLocal({ ...options, activate: false, withAcp: values['with-acp'] });
@@ -516,16 +667,28 @@ export async function runManageCli([command, ...args], options = {}) {
           await fs.rm(local.releaseDir, { recursive: true, force: true });
           throw error;
         }
+        // Once T3 or the active record points at the new local release, the new relay must stay in place.
+        let clientSwitched = false;
         try {
-          if (!values['skip-t3']) await registerT3Provider(local.binaryPath, {
-            ...options, confirmTakeover: values['confirm-takeover'] ?? options.confirmTakeover,
-          });
+          if (!values['skip-t3']) {
+            await registerT3Provider(local.binaryPath, {
+              ...options, confirmTakeover: values['confirm-takeover'] ?? options.confirmTakeover,
+            });
+            clientSwitched = true;
+          }
           await atomicWrite(layout.active, json({ ...local, t3Registered: !values['skip-t3'] }));
+          clientSwitched = true;
+          const shims = await writeManagedShims(layout, local.binaryPath);
+          return { local: { ...local, shims }, remote, registered: !values['skip-t3'] };
         } catch (error) {
-          if (remote) throw new Error(`Remote release ${remote.version} is active. Local activation or T3 registration failed. ${error.message}`, { cause: error });
-          throw error;
+          if (!clientSwitched) await fs.rm(local.releaseDir, { recursive: true, force: true }).catch(() => {});
+          if (!remote) throw error;
+          const restored = clientSwitched ? false : await restoreRemote(config, remote, options).catch(() => false);
+          const remoteStatus = restored ? 'was rolled back to the previous release'
+            : clientSwitched ? 'was retained' : 'could not be confirmed rolled back';
+          throw new Error(`Remote release ${remote.version} ${remoteStatus}. `
+            + `Local activation or T3 registration failed. ${error.message}`, { cause: error });
         }
-        return { local, remote, registered: !values['skip-t3'] };
       });
     }
     case 'status': return getStatus({ ...options, live: values.live });

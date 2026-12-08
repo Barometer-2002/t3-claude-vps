@@ -1,7 +1,10 @@
 import { existsSync, realpathSync } from 'node:fs';
-import { mkdir, readFile, rename, rm, stat, unlink, utimes, writeFile } from 'node:fs/promises';
+import { randomUUID } from 'node:crypto';
+import { mkdir, readFile, rm, unlink, utimes, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
+import { replaceFile, withOwnerLock } from '../src/core/atomic-file.mjs';
 import { loadBridgeConfig } from '../src/core/config.mjs';
 import { resolveProjectIdentity } from '../src/core/project.mjs';
 import { remotePath, runSshInput, shellQuote } from '../src/core/ssh.mjs';
@@ -17,13 +20,27 @@ function javaHash32(str) {
   return hash;
 }
 
+function canonicalCwd(cwd) {
+  try { return realpathSync(cwd); }
+  catch { return path.resolve(cwd); }
+}
+
+function projectKey(cwd) {
+  let real = cwd;
+  try { real = realpathSync.native(cwd); } catch {}
+  return process.platform === 'win32' ? real.toLowerCase() : real;
+}
+
+function belongsTo(meta, cwd) {
+  return typeof meta?.localCwd === 'string' && projectKey(meta.localCwd) === projectKey(cwd);
+}
+
+function assertProject(meta, cwd) {
+  if (meta && !belongsTo(meta, cwd)) throw new Error('Session belongs to a different workspace.');
+}
+
 export function encodeWinProjectDir(cwd) {
-  let normalized;
-  try {
-    normalized = realpathSync(cwd);
-  } catch {
-    normalized = path.resolve(cwd);
-  }
+  const normalized = canonicalCwd(cwd);
   const replaced = normalized.replace(/[^a-zA-Z0-9]/g, '-');
   if (replaced.length <= 200) return replaced;
   return `${replaced.slice(0, 200)}-${Math.abs(javaHash32(normalized)).toString(36)}`;
@@ -77,9 +94,9 @@ export async function uploadForkIfNeeded(config, project, sessionId, {
 } = {}) {
   if (process.env.CLAUDE_VPS_ACP_DISABLE_MIRROR === '1' || !isValidUuid(sessionId)) return;
   const mirror = createSessionMirror({ mirrorDir });
-  const index = await mirror.readIndex();
+  const existing = await mirror.assertSessionProject(sessionId, project.cwd);
   const winKey = encodeWinProjectDir(project.cwd);
-  if (index.sessions[sessionId]?.remoteCwd && index.sessions[sessionId].winKey === winKey) return;
+  if (existing?.remoteCwd) return;
   const file = path.join(mirrorDir, 'projects', winKey, sessionId + '.jsonl');
   let content;
   try { content = await readFile(file, 'utf8'); }
@@ -105,7 +122,6 @@ export function createSessionMirror({
   const indexPath = path.join(mirrorDir, '.mirror-index.json');
   const listCache = new Map();
   let bridgePromise = null;
-  let indexWriteChain = Promise.resolve();
 
   async function getBridge() {
     if (!bridgePromise) {
@@ -124,23 +140,50 @@ export function createSessionMirror({
   async function readIndex() {
     try {
       const parsed = JSON.parse(await readFile(indexPath, 'utf8'));
-      if (parsed && typeof parsed === 'object' && parsed.sessions && typeof parsed.sessions === 'object') {
+      if (parsed?.version === 1 && parsed.sessions && typeof parsed.sessions === 'object' && !Array.isArray(parsed.sessions)) {
         return parsed;
       }
-    } catch {}
+      throw new Error('Unsupported ACP session mirror index.');
+    } catch (error) {
+      if (error.code !== 'ENOENT') throw error;
+    }
     return { version: 1, sessions: {} };
   }
 
-  async function writeIndex(nextIndex) {
-    const write = async () => {
-      await ensureDirs();
-      const tmp = `${indexPath}.${process.pid}.${Date.now()}.tmp`;
-      await writeFile(tmp, JSON.stringify(nextIndex, null, 2), 'utf8');
-      await rename(tmp, indexPath);
-    };
-    const next = indexWriteChain.catch(() => {}).then(write);
-    indexWriteChain = next;
-    await next;
+  function updateIndex(update) {
+    return withOwnerLock(indexPath + '.lock', async () => {
+      const index = await readIndex();
+      if (await update(index.sessions)) {
+        const tmp = `${indexPath}.${randomUUID()}.tmp`;
+        try {
+          await writeFile(tmp, JSON.stringify(index, null, 2), 'utf8');
+          await replaceFile(tmp, indexPath);
+        } finally {
+          await rm(tmp, { force: true }).catch(() => {});
+        }
+      }
+    }, { timeoutMs: 15_000 });
+  }
+
+  function mirrorFile(winKey, sessionId) {
+    return path.join(mirrorDir, 'projects', winKey, `${sessionId}.jsonl`);
+  }
+
+  async function assertSessionProject(sessionId, cwd) {
+    if (!isValidUuid(sessionId)) return;
+    const meta = (await readIndex()).sessions[sessionId];
+    if (cwd) assertProject(meta, canonicalCwd(cwd));
+    return meta;
+  }
+
+  async function filterSessionList(sessions, cwd) {
+    const canonical = canonicalCwd(cwd);
+    const index = await readIndex();
+    return sessions.filter(session => {
+      const meta = isValidUuid(session?.sessionId) ? index.sessions[session.sessionId] : undefined;
+      if (meta) return belongsTo(meta, canonical);
+      return typeof session?.cwd === 'string' && projectKey(canonicalCwd(session.cwd)) === projectKey(canonical);
+    });
   }
 
   async function writeMirroredFile(localCwd, sessionId, rawContent, mtimeMs, { remoteCwd } = {}) {
@@ -148,15 +191,18 @@ export function createSessionMirror({
     const dir = path.join(mirrorDir, 'projects', winKey);
     await mkdir(dir, { recursive: true });
     const file = path.join(dir, `${sessionId}.jsonl`);
-    const tmp = `${file}.${process.pid}.${Date.now()}.tmp`;
+    const tmp = `${file}.${randomUUID()}.tmp`;
     const rewritten = rewriteJsonlRemoteToLocal(rawContent, { remoteCwd, localCwd });
-    await writeFile(tmp, rewritten, 'utf8');
-    await rename(tmp, file);
+    try {
+      await writeFile(tmp, rewritten, 'utf8');
+      await replaceFile(tmp, file);
+    } finally {
+      await rm(tmp, { force: true }).catch(() => {});
+    }
     if (Number.isFinite(mtimeMs) && mtimeMs > 0) {
       const sec = mtimeMs / 1000;
       await utimes(file, sec, sec).catch(() => {});
     }
-    return { winKey, file };
   }
 
   async function buildWorkspaceInfo(bridge, cwd) {
@@ -174,8 +220,7 @@ export function createSessionMirror({
       listCache.clear();
       return;
     }
-    const key = path.resolve(cwd).toLowerCase();
-    listCache.delete(key);
+    listCache.delete(projectKey(canonicalCwd(cwd)));
   }
 
   async function syncSessionList(cwd) {
@@ -185,7 +230,7 @@ export function createSessionMirror({
     if (!bridge) return { skipped: true };
 
     const wsInfo = await buildWorkspaceInfo(bridge, cwd);
-    const cacheKey = wsInfo.cwd.toLowerCase();
+    const cacheKey = projectKey(wsInfo.cwd);
     const cachedAt = listCache.get(cacheKey);
     if (cachedAt && Date.now() - cachedAt < listTtlMs) {
       return { cached: true, cwd: wsInfo.cwd };
@@ -195,8 +240,8 @@ export function createSessionMirror({
     const winKey = encodeWinProjectDir(wsInfo.cwd);
     const known = {};
     for (const [sid, meta] of Object.entries(index.sessions)) {
-      if (meta && meta.winKey === winKey) {
-        known[sid] = { mtimeMs: meta.mtimeMs, size: meta.size, hasHead: meta.hasHead === true };
+      if (isValidUuid(sid) && belongsTo(meta, wsInfo.cwd) && meta.remoteCwd) {
+        known[sid] = { mtimeMs: meta.mtimeMs, size: meta.size, hasHead: meta.hasHead === true && existsSync(mirrorFile(winKey, sid)) };
       }
     }
 
@@ -204,36 +249,32 @@ export function createSessionMirror({
     const remoteCwd = res.remoteCwd;
     const activeIds = new Set();
 
-    for (const item of res.sessions ?? []) {
-      if (!isValidUuid(item?.id)) continue;
-      activeIds.add(item.id);
-      if (item.unchanged && index.sessions[item.id]) {
-        continue;
-      }
-      if (typeof item.content === 'string') {
+    await updateIndex(async sessions => {
+      let changed = false;
+      for (const item of res.sessions ?? []) {
+        if (!isValidUuid(item?.id)) continue;
+        activeIds.add(item.id);
+        if (typeof item.content !== 'string') continue;
+        const current = sessions[item.id];
+        if (current && !belongsTo(current, wsInfo.cwd)) continue;
+        // A fetch, retitle or other list may have updated this entry during the remote call.
+        if (!isDeepStrictEqual(current, index.sessions[item.id])) continue;
         await writeMirroredFile(wsInfo.cwd, item.id, item.content, item.mtimeMs, { remoteCwd });
-        index.sessions[item.id] = {
-          localCwd: wsInfo.cwd,
-          winKey,
-          remoteCwd,
-          mtimeMs: item.mtimeMs,
-          size: item.size,
-          full: item.full === true,
-          hasHead: true,
+        sessions[item.id] = {
+          localCwd: wsInfo.cwd, winKey, remoteCwd, mtimeMs: item.mtimeMs,
+          size: item.size, full: item.full === true, hasHead: true,
         };
+        changed = true;
       }
-    }
-
-    // Prune sessions previously synced from VPS for this workspace that no longer exist on VPS.
-    // Preserve unsynced local-only forks (remoteCwd === null) until their first resume uploads them.
-    for (const [sid, meta] of Object.entries(index.sessions)) {
-      if (meta && meta.winKey === winKey && meta.remoteCwd && !activeIds.has(sid)) {
-        delete index.sessions[sid];
-        await unlink(path.join(mirrorDir, 'projects', winKey, `${sid}.jsonl`)).catch(() => {});
+      for (const sid of Object.keys(known)) {
+        if (activeIds.has(sid) || !isDeepStrictEqual(sessions[sid], index.sessions[sid])) continue;
+        await unlink(mirrorFile(winKey, sid)).catch(error => { if (error.code !== 'ENOENT') throw error; });
+        delete sessions[sid];
+        changed = true;
       }
-    }
+      return changed;
+    });
 
-    await writeIndex(index);
     listCache.set(cacheKey, Date.now());
     return { ok: true, cwd: wsInfo.cwd, count: activeIds.size };
   }
@@ -250,14 +291,14 @@ export function createSessionMirror({
 
     const wsInfo = await buildWorkspaceInfo(bridge, resolvedCwd);
     const winKey = encodeWinProjectDir(wsInfo.cwd);
-    const localFile = path.join(mirrorDir, 'projects', winKey, `${sessionId}.jsonl`);
     const prev = index.sessions[sessionId];
-    const localExists = existsSync(localFile);
+    assertProject(prev, wsInfo.cwd);
+    const localExists = existsSync(mirrorFile(winKey, sessionId));
 
     const req = {
       workspaceInfo: wsInfo,
       sessionId,
-      ...(prev && prev.full === true && localExists ? { mtimeMs: prev.mtimeMs, size: prev.size } : {}),
+      ...(prev?.remoteCwd && prev.full === true && localExists ? { mtimeMs: prev.mtimeMs, size: prev.size } : {}),
     };
     const res = await runRemoteOp(bridge, 'fetch', req);
     if (!res?.ok) {
@@ -267,17 +308,17 @@ export function createSessionMirror({
       return { ok: true, id: sessionId, unchanged: true, localCwd: wsInfo.cwd };
     }
     if (typeof res.content === 'string') {
-      await writeMirroredFile(wsInfo.cwd, sessionId, res.content, res.mtimeMs, { remoteCwd: res.remoteCwd });
-      index.sessions[sessionId] = {
-        localCwd: wsInfo.cwd,
-        winKey,
-        remoteCwd: res.remoteCwd,
-        mtimeMs: res.mtimeMs,
-        size: res.size,
-        full: true,
-        hasHead: true,
-      };
-      await writeIndex(index);
+      await updateIndex(async sessions => {
+        const current = sessions[sessionId];
+        assertProject(current, wsInfo.cwd);
+        if (!isDeepStrictEqual(current, prev) && current?.full && current.mtimeMs >= res.mtimeMs) return false;
+        await writeMirroredFile(wsInfo.cwd, sessionId, res.content, res.mtimeMs, { remoteCwd: res.remoteCwd });
+        sessions[sessionId] = {
+          localCwd: wsInfo.cwd, winKey, remoteCwd: res.remoteCwd, mtimeMs: res.mtimeMs,
+          size: res.size, full: true, hasHead: true,
+        };
+        return true;
+      });
       invalidateCacheForCwd(wsInfo.cwd);
     }
     return { ok: true, id: sessionId, synced: true, localCwd: wsInfo.cwd };
@@ -285,44 +326,41 @@ export function createSessionMirror({
 
   async function registerSessionLocal(sessionId, cwd) {
     if (!isValidUuid(sessionId) || !cwd) return;
-    await ensureDirs();
-    const index = await readIndex();
-    const resolved = (() => {
-      try { return realpathSync(cwd); } catch { return path.resolve(cwd); }
-    })();
-    const winKey = encodeWinProjectDir(resolved);
-    const existing = index.sessions[sessionId];
-    if (!existing) {
-      index.sessions[sessionId] = {
+    const resolved = canonicalCwd(cwd);
+    await updateIndex(sessions => {
+      const existing = sessions[sessionId];
+      assertProject(existing, resolved);
+      if (existing) return false;
+      sessions[sessionId] = {
         localCwd: resolved,
-        winKey,
+        winKey: encodeWinProjectDir(resolved),
         remoteCwd: null,
         mtimeMs: Date.now(),
         size: 0,
         full: true,
         hasHead: true,
       };
-      await writeIndex(index);
-    }
+      return true;
+    });
     invalidateCacheForCwd(resolved);
   }
 
   async function deleteRemoteSession(sessionId, cwd) {
     if (!isValidUuid(sessionId)) return { skipped: true };
     const bridge = await getBridge();
-    const index = await readIndex();
-    const resolvedCwd = cwd || index.sessions[sessionId]?.localCwd;
+    const existing = await assertSessionProject(sessionId, cwd);
+    const resolvedCwd = cwd ? canonicalCwd(cwd) : existing?.localCwd;
     const result = bridge && resolvedCwd
       ? await runRemoteOp(bridge, 'delete', { workspaceInfo: await buildWorkspaceInfo(bridge, resolvedCwd), sessionId })
       : { skipped: true };
-    if (index.sessions[sessionId]) {
-      const { winKey } = index.sessions[sessionId];
-      delete index.sessions[sessionId];
-      await writeIndex(index);
-      if (winKey) {
-        await unlink(path.join(mirrorDir, 'projects', winKey, `${sessionId}.jsonl`)).catch(() => {});
-      }
-    }
+    if (resolvedCwd) await updateIndex(async sessions => {
+      const current = sessions[sessionId];
+      assertProject(current, resolvedCwd);
+      if (!current) return false;
+      await unlink(mirrorFile(encodeWinProjectDir(resolvedCwd), sessionId)).catch(error => { if (error.code !== 'ENOENT') throw error; });
+      delete sessions[sessionId];
+      return true;
+    });
     invalidateCacheForCwd(resolvedCwd);
     return result;
   }
@@ -330,19 +368,20 @@ export function createSessionMirror({
   async function retitleRemoteSession(sessionId, title, cwd) {
     if (!isValidUuid(sessionId) || typeof title !== 'string' || !title.trim()) return { skipped: true };
     const bridge = await getBridge();
-    const index = await readIndex();
-    const resolvedCwd = cwd || index.sessions[sessionId]?.localCwd;
+    const existing = await assertSessionProject(sessionId, cwd);
+    const resolvedCwd = cwd ? canonicalCwd(cwd) : existing?.localCwd;
     invalidateCacheForCwd(resolvedCwd);
     if (!bridge || !resolvedCwd) return { skipped: true };
     const wsInfo = await buildWorkspaceInfo(bridge, resolvedCwd);
     const res = await runRemoteOp(bridge, 'retitle', { workspaceInfo: wsInfo, sessionId, title: title.trim() });
-    if (res?.ok && index.sessions[sessionId]) {
-      index.sessions[sessionId].mtimeMs = res.mtimeMs;
-      index.sessions[sessionId].size = res.size;
-      await writeIndex(index);
-      const localFile = path.join(mirrorDir, 'projects', encodeWinProjectDir(wsInfo.cwd), `${sessionId}.jsonl`);
-      await utimes(localFile, res.mtimeMs / 1000, res.mtimeMs / 1000).catch(() => {});
-    }
+    if (res?.ok) await updateIndex(sessions => {
+      const current = sessions[sessionId];
+      assertProject(current, wsInfo.cwd);
+      if (!current?.remoteCwd) return false;
+      current.full = false;
+      current.hasHead = false;
+      return true;
+    });
     return res;
   }
 
@@ -357,6 +396,8 @@ export function createSessionMirror({
     ensureDirs,
     syncSessionList,
     ensureFullSession,
+    assertSessionProject,
+    filterSessionList,
     registerSessionLocal,
     deleteRemoteSession,
     retitleRemoteSession,
