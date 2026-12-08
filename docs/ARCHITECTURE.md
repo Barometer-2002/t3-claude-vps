@@ -4,6 +4,8 @@
 
 ## 1. 总体结构
 
+v2 把文件和终端分成两条执行路径。文件工具经过 Windows 侧的 `windows-workspace` 调用，终端通过 Claude Code 原生 `Bash` 和独立的 SSH 反向转发回到 Windows。T3 和 ACP 的协议适配与 `chat` 的交互环境共用本地配置、策略和工具实现。
+
 账号登录态与唯一官方 Claude Code 决策层运行在**单租户个人 Linux VPS**；项目文件、统一工具封装、本地规则/Hooks、外部 MCP 与前端适配运行在 **Windows 本机**。
 
 ```mermaid
@@ -43,6 +45,8 @@ flowchart TB
     ADAPT <--> FACADE
     ADAPT <==> SSH <==> RELAY
     SSH <--> SSHD
+    CHAT <-->|"PTY 与回环 HTTP（MCP / Hook）"| SSH
+    CHAT <--> FACADE
 ```
 
 ---
@@ -64,7 +68,17 @@ flowchart TB
 
 ---
 
-## 3. 明确不在本轮范围内的 Backlog
+## 3. 文件与终端如何分工
+
+| 调用 | 执行与审批 | 退出后的行为 |
+| --- | --- | --- |
+| `read / grep / glob` | Windows 工作区经私有 `fastctx.exe serve` 读取项目内容，原生媒体结果沿桥接返回。 | 随会话关闭本机工具进程。 |
+| `edit / write` | Windows 工作区校验项目路径、审批与覆写条件，通过 Worktree 写锁更新文件。 | 本机文件保留改动，返回哈希与 Diff。 |
+| 原生 `Bash` | 本地策略校验设备别名和脚本，再经反向转发交给 Windows 回环 `sshd.exe`。`chat` 使用会话回环 HTTP Hook。 | 会话的 Job Object 回收子进程。通过终端直接写文件时，由 shell 自己执行，工作区写锁仅覆盖文件工具。 |
+
+默认 `allowVpsBash: false`。VPS 原生 `Bash` 只接受受控设备命令，原生 `Read` 仅用于取回当前会话保存的输出。开启 VPS 访问的影响见 [安全说明](../SECURITY.md)。旧版任务运行器、媒体暂存和 CodexHost 插件接入保存在 1.x。版本迁移见 [兼容性说明](COMPATIBILITY.md)。
+
+## 4. 暂未实施
 
 以下能力暂未实施，后续按需单独立项：
 
@@ -77,7 +91,7 @@ flowchart TB
 
 ---
 
-## 4. 第三方开源复用
+## 5. 第三方开源复用
 
 - **`fastctx`**（`MIT OR Apache-2.0`）：提供 `read`、`grep`、`glob` 本地 Rust 执行引擎，由用户本机安装，不提交二进制进仓库。
 - **`cc-desk-tunnel`**（`Apache-2.0`，commit `479f0ee`）：Step 2 移植 Windows 普通用户回环 `sshd.exe` 启动与 Job Object 监管脚本，保留版权与 `NOTICE`。

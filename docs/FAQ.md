@@ -20,6 +20,14 @@ HTTP/SSE 请求头和 stdio 子进程环境由 Windows 本机的 MCP 代理管�
 
 先确认客户端传入了仍可读取的本机文件路径。整个传输帧的上限为 16 MiB，包含编码和封装开销。PDF 可以减少读取页数，单张图片超限时需要先压缩或降采样。[附件指南](ATTACHMENTS.md)
 
+## 为什么找不到旧版的 `run / job`？
+
+v2 把命令执行交给 Claude Code 原生 `Bash`，经 `device-pwsh / device-bash` 返回 Windows。文件工具则由 `windows-workspace` 提供。它们的权限与进程生命周期见 [架构说明](ARCHITECTURE.md#3-文件与终端如何分工)。
+
+## 试用 v2 时需要先卸载 1.x 吗？
+
+可保留旧安装，用本版安装器迁移 T3 注册并验证客户端。CodexHost 插件继续使用 1.2.1。如果要退出某个旧入口，按旧版标签的命令操作。[迁移与旧版卸载](COMPATIBILITY.md)
+
 ## 如何反馈问题？
 
 先运行 `node .\src\cli\manage.mjs diagnose`，报告脱敏版本、客户端入口、报错阶段和最小复现步骤。安全问题走私密报告通道。[安全说明](../SECURITY.md)

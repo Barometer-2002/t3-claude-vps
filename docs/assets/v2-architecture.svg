@@ -1,0 +1,80 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="920" height="394" viewBox="0 0 920 394" role="img" aria-labelledby="title description">
+  <title id="title">T3 Claude VPS v2 接入架构</title>
+  <desc id="description">Windows 上的 T3 Code、ACP v1 和交互终端经 SSH 连接 VPS。文件调用由 Windows 工作区工具执行，原生 Bash 通过 SSH 反向转发连接 Windows 回环 sshd。</desc>
+  <style>
+    svg { font-family: "Segoe UI", "Microsoft YaHei", "PingFang SC", "Noto Sans CJK SC", sans-serif; }
+    .zone { fill: #f6f8fa; stroke: #d0d7de; stroke-width: 1.5; }
+    .card { fill: #fff; stroke: #d0d7de; stroke-width: 1.25; }
+    .accent { fill: #fffaf7; stroke: #c96442; stroke-width: 1.5; }
+    .title { fill: #1f2328; font-size: 16px; font-weight: 700; }
+    .detail { fill: #57606a; font-size: 12px; }
+    .caption { fill: #833f29; font-size: 12px; font-weight: 600; }
+    .wire { fill: none; stroke: #8c959f; stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; }
+    .ssh { fill: none; stroke: #ad5438; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+    @media (prefers-color-scheme: dark) {
+      .zone { fill: #161b22; stroke: #30363d; }
+      .card { fill: #0d1117; stroke: #30363d; }
+      .accent { fill: #1b1412; stroke: #e5a38a; }
+      .title { fill: #f0f6fc; }
+      .detail { fill: #a5afba; }
+      .caption { fill: #f1ae94; }
+      .wire { stroke: #8c98a4; }
+      .ssh { stroke: #e5a38a; }
+    }
+  </style>
+
+  <rect class="zone" x="16" y="16" width="500" height="362" rx="14"/>
+  <rect class="zone" x="650" y="16" width="254" height="362" rx="14"/>
+  <text class="title" x="34" y="45">Windows 本机</text>
+  <text class="detail" x="150" y="45">项目 · 权限 · 本机 MCP 与 Hooks</text>
+  <text class="title" x="668" y="45">Linux VPS</text>
+  <text class="detail" x="755" y="45">登录态 · 模型请求</text>
+
+  <g text-anchor="middle">
+    <rect class="card" x="32" y="62" width="146" height="64" rx="10"/>
+    <text class="title" x="105" y="88">T3 Code</text>
+    <text class="detail" x="105" y="109">stream-json</text>
+
+    <rect class="card" x="193" y="62" width="146" height="64" rx="10"/>
+    <text class="title" x="266" y="88">ACP v1</text>
+    <text class="detail" x="266" y="109">stdio · 会话镜像</text>
+
+    <rect class="card" x="354" y="62" width="146" height="64" rx="10"/>
+    <text class="title" x="427" y="88">独立终端</text>
+    <text class="detail" x="427" y="109">claude-vps chat</text>
+  </g>
+
+  <path class="wire" d="M105 126v22m161-22v22m161-22v22"/>
+  <rect class="accent" x="32" y="148" width="468" height="84" rx="10"/>
+  <text class="title" x="48" y="179">Windows 桥接</text>
+  <text class="detail" x="48" y="204">客户端适配 · 工作区规则 · 本机 MCP 转发</text>
+
+  <path class="wire" d="M144 232v38m-4-6 4 6 4-6"/>
+  <rect class="card" x="32" y="272" width="222" height="88" rx="10"/>
+  <text class="title" x="46" y="300">文件与 MCP</text>
+  <text class="detail" x="46" y="324">FastCtx · 读取、搜索与列举</text>
+  <text class="detail" x="46" y="344">编辑、写入、Diff 与写锁</text>
+
+  <rect class="card" x="270" y="272" width="230" height="88" rx="10"/>
+  <text class="title" x="284" y="300">Windows 终端</text>
+  <text class="detail" x="284" y="324">回环 sshd · PowerShell</text>
+  <text class="detail" x="284" y="344">可选 Git Bash</text>
+
+  <rect class="accent" x="666" y="148" width="222" height="84" rx="10"/>
+  <text class="title" x="680" y="179">VPS 中继</text>
+  <text class="detail" x="680" y="204">relay.mjs · 无 npm 依赖</text>
+
+  <path class="wire" d="M777 232v38m-4-6 4 6 4-6"/>
+  <rect class="card" x="666" y="272" width="222" height="88" rx="10"/>
+  <text class="title" x="680" y="300">官方 Claude Code</text>
+  <text class="detail" x="680" y="324">原生 Bash 调用 Windows</text>
+  <text class="detail" x="680" y="344">默认关闭 VPS 本机命令</text>
+
+  <path class="ssh" d="M500 185h166m-7-4 7 4-7 4m7 10H500m7-4-7 4 7 4"/>
+  <text class="caption" x="583" y="169" text-anchor="middle">SSH 会话</text>
+  <text class="detail" x="583" y="221" text-anchor="middle">对话 / 文件 / MCP</text>
+
+  <path class="ssh" d="M666 319H500m7-4-7 4 7 4" stroke-dasharray="5 4"/>
+  <text class="caption" x="583" y="302" text-anchor="middle">SSH 反向转发</text>
+  <text class="detail" x="583" y="342" text-anchor="middle">原生 Bash</text>
+</svg>

@@ -1,54 +1,150 @@
-# T3 Claude VPS
+<p align="center">
+  <img src="docs/assets/icon.svg" width="72" height="72" alt="">
+</p>
+<h1 align="center">T3 Claude VPS</h1>
+<p align="center"><strong>Claude 账号留在 VPS，代码、工具与 MCP 留在你的 Windows 电脑上。</strong></p>
+<p align="center">
+  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/version-v1.3.0--alpha.1-D97757?style=flat" alt="Version v1.3.0-alpha.1"></a>
+  <a href="https://github.com/Barometer-2002/t3-claude-vps/actions/workflows/checks.yml"><img src="https://img.shields.io/github/actions/workflow/status/Barometer-2002/t3-claude-vps/checks.yml?branch=main&amp;style=flat&amp;label=main%20build" alt="Build (main)"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/github/license/Barometer-2002/t3-claude-vps?style=flat" alt="License"></a>
+  <a href="https://github.com/Barometer-2002/t3-claude-vps/stargazers"><img src="https://img.shields.io/github/stars/Barometer-2002/t3-claude-vps?style=flat" alt="Stars"></a>
+  <a href="https://github.com/Barometer-2002/t3-claude-vps/forks"><img src="https://img.shields.io/github/forks/Barometer-2002/t3-claude-vps?style=flat" alt="Forks"></a>
+</p>
+<p align="center">
+  <a href="https://github.com/Barometer-2002/t3-claude-vps/releases/download/v1.3.0-alpha.1/t3-claude-vps-v1.3.0-alpha.1.zip"><strong>下载 Windows 安装包</strong></a> ·
+  <a href="#快速开始">快速开始</a> ·
+  <a href="#四种接入方式对比">接入对比</a> ·
+  <a href="#工作原理">工作原理</a> ·
+  <a href="#acp-v1-接入">ACP v1</a> ·
+  <a href="#文档导航">文档</a>
+</p>
+<p align="center"><sub>v1.3.0-alpha.1 预发布候选 · ZIP 直链在 GitHub Release 上传附件后生效</sub></p>
 
-Claude Code 和登录态运行在 Linux VPS。T3 Code 或 ACP 客户端运行在 Windows，桥接把文件读写、命令、权限审批和本机 MCP 调用送回 Windows 执行。
+---
 
-当前预发布候选为 `1.3.0-alpha.1`。本地工作区支持 Windows，远端运行环境为 Linux VPS。新版桥接使用 `.claude-vps/v2` 安装目录。已有 `1.2.1` 或更早版本的环境可按迁移说明试用，CodexHost 插件继续使用 `v1.2.1`。[变更记录](CHANGELOG.md) · [迁移说明](docs/COMPATIBILITY.md)
+## 这个项目解决什么问题
+
+如果 Claude Code 登录在一台个人 Linux VPS 上，而代码仓库、编译器和 MCP 工具都在 Windows 上，T3 Claude VPS 可以让客户端使用 VPS 上的 Claude Code，同时在 Windows 读写文件、执行命令和运行 MCP。项目文件无需同步到 VPS，本机 MCP 的连接凭据保留在 Windows。
+
+---
+
+## 四种接入方式对比
+
+| 对比维度 | T3 Code 本机直连 | T3 Code + Claude VPS | T3 Code + ACP | 其他 ACP v1 客户端 |
+| --- | --- | --- | --- | --- |
+| Claude 登录与模型请求 | Windows | Linux VPS | Linux VPS | Linux VPS |
+| 文件与终端执行 | Windows | Windows | Windows | Windows |
+| 接入协议 | 本机 `stream-json` | `stream-json` 经 SSH 桥接 | ACP v1，经同一套桥接 | ACP v1 stdio，经同一套桥接 |
+| 工具与会话界面 | T3 原生 | T3 原生工具卡片、审批和 Diff | 由 T3 ACP 界面呈现 | 工具卡片、会话列表和恢复随宿主支持 |
+
+独立终端可直接运行交互式 Claude Code，会话中的本机工具走同一套桥接。
+
+---
+
+## 工作原理
+
+<p align="center">
+  <img src="docs/assets/v2-architecture.svg" width="880" alt="Windows 客户端经 SSH 连接 VPS。文件和 MCP 调用返回 Windows，终端通过 SSH 反向转发执行。">
+</p>
+
+1. **请求到 VPS**。Windows 启动器通过 SSH 连接 VPS 中继，由 VPS 上已登录的官方 Claude Code 发出模型请求。
+2. **文件回 Windows**。`windows-workspace` 调用本机私有 FastCtx 做读、搜、列举。`edit` 和 `write` 由工作区执行层检查权限、锁和覆写条件，返回 Diff。本机 MCP 和 Hooks 同样在 Windows 执行。
+3. **命令回 Windows**。原生 `Bash` 经 SSH 反向转发到 Windows 回环 `sshd`，执行 PowerShell 或 Git Bash。默认禁止 VPS 本机命令和 `scp` / `sftp`。
+
+[架构与数据流](docs/ARCHITECTURE.md) · [配置与权限](docs/CONFIGURATION.md) · [安全说明](SECURITY.md)
+
+---
+
+## 入口与安装方式
+
+| 入口 | 参数 | 安装后如何使用 |
+| --- | --- | --- |
+| T3 Code 原生 | `-Mode T3` | 打开 Windows 项目，在模型选择器选 **Claude VPS**。 |
+| ACP v1 stdio | `-Mode Acp` | 在客户端添加自定义 Agent，命令使用安装器输出的 ACP 可执行文件路径。 |
+| 独立终端 | `-Mode Chat` | 在 Windows 项目目录启动 `claude-vps.cmd`。 |
+| T3 Code 与 ACP | `-Mode Both` | 同时注册 T3 Provider 和安装 ACP 包装器。 |
+
+仍使用 CodexHost 插件时，继续用 [v1.2.1](https://github.com/Barometer-2002/t3-claude-vps/tree/v1.2.1)。
+
+---
 
 ## 快速开始
 
-解压完整发行包后，双击 [install.cmd](install.cmd)，选择 T3 Code、ACP 或独立终端并按提示操作。卸载时双击 [uninstall.cmd](uninstall.cmd)。它会恢复此前的 T3 Provider 注册，默认保留 Windows 连接配置。
+### 方式 A：让 Agent 引导安装
 
-交给 Agent 安装时，可以复制下面这段话，并提供解压后的目录。
+将完整解压后的候选包目录交给 Agent，请它按 [Agent 安装指南](docs/AGENT-INSTALL.md) 检查依赖和 SSH，再安装所需入口并验证本机文件读取。
 
-> 请按 [Agent 安装指南](docs/AGENT-INSTALL.md) 安装 T3 Claude VPS。默认接入 T3 Code，优先使用已有 SSH 配置。安装后请验证 VPS 连通、Claude 登录状态，并用隔离测试文件验收。
+### 方式 B：手动安装
 
-Windows 需要 Node.js 22+、Win32-OpenSSH（含 `ssh.exe`、`sshd.exe`、`ssh-keygen.exe`）、PowerShell 7（`pwsh.exe`）、本机 `fastctx.exe`（`npm install -g fastctx` 或通过 `fastctxPath` 指定）以及 .NET Framework 4 的编译器（`csc.exe`）；可选安装 Git for Windows 以启用 `device-bash`。VPS 需要 Node.js 22+、Bash 和已登录的 Claude Code 2.1.0 或以上版本。先确认 Windows 可以通过 SSH 别名非交互连接 VPS。
+Linux VPS 需要 **已登录的 Claude Code 2.1.0+、Node.js 22+ 和 Bash**。Windows 需要 **PowerShell 7、Node.js 22+、Win32-OpenSSH、FastCtx 与 .NET Framework 4 编译器**。ACP 在 Windows 上需要 Node.js 24+ 与 npm。[依赖和 SSH 配置](docs/SETUP.md)
 
-也可以在 PowerShell 7 中指定 SSH 别名和接入方式，将 `my-linux-host` 换成自己的 SSH 别名。
+解压完整 ZIP 后双击 [install.cmd](install.cmd)，选入口并输入 VPS 的 SSH 别名。也可在解压目录的 PowerShell 7 中运行下面的命令，先把 `my-linux-host` 换成自己的别名。SSH 输出 VPS 上的 Node.js 和 Claude Code 路径后，再执行安装。
 
-```powershell
+~~~powershell
+ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes my-linux-host 'command -v node && command -v claude'
 .\install.ps1 -SshHost my-linux-host -Mode T3
-```
+~~~
 
-重新加载 T3 Code，在模型选择器中选 **Claude VPS**，打开本地项目后用一条读取文件的请求验证。安装会注册独立的 `claude-vps` Provider，并为已有实例保留其 Claude 用户目录和先前的注册信息。[T3 接入](docs/T3CODE.md#v2-接入与验证)
+### 安装与首次使用
 
-| 入口 | 安装方式 |
+按上表启动所选入口。T3 Code 已经打开时，先重新加载客户端，再选择 **Claude VPS**。使用独立终端时，先在 PowerShell 进入本地项目目录，再运行安装器输出的命令。默认入口如下。
+
+~~~powershell
+& "$env:USERPROFILE\.claude-vps\v2\bin\claude-vps.cmd"
+~~~
+
+在 Windows 测试项目中创建 `bridge-check.txt`，写入任意一行。让 Claude 读取并复述，核对返回内容。[T3 Code 使用指南](docs/T3CODE.md)
+
+---
+
+## ACP v1 接入
+
+只安装 ACP 时，在解压目录运行以下命令。
+
+~~~powershell
+.\install.ps1 -SshHost my-linux-host -Mode Acp
+~~~
+
+在客户端添加自定义 **stdio Agent**，把安装器输出的 `claude-vps-acp.exe` 完整路径填入命令字段。打开 Windows 项目后新建会话。客户端支持时，可在同一项目加载历史。升级后使用安装器给出的新路径。[ACP v1 指南](docs/ACP.md)
+
+---
+
+## 从旧版升级或卸载
+
+v2 在 Windows 和 VPS 各使用独立的 `.claude-vps/v2` 目录。先保留旧版，用同一份新安装包更新两端，再验证新入口。旧版 `run / job` 改用 v2 的原生终端通道。
+
+只停用旧入口时，在**对应旧版的解压目录**运行下表命令。v2 已接管同名 T3 Provider 时，由 v2 管理注册与回滚。要退出 v2 并停用旧 T3，先用 v2 回滚恢复原注册。
+
+| 旧入口 | 在旧版目录运行 |
 | --- | --- |
-| T3 Code 原生 `claudeAgent` | `.\install.ps1 -Mode T3`，适用于原生工具卡片、审批和使用量事件 |
-| ACP v1 stdio | Windows 使用 Node.js 24+ 与 npm 后运行 `.\install.ps1 -Mode Acp`。同时注册 T3 用 `-Mode Both` |
-| `chat` 1× 交互终端 | 安装后自动写入 `%USERPROFILE%\.claude-vps\v2\bin\claude-vps.cmd`（若 `%USERPROFILE%\.local\bin` 存在则同步写入）；直接运行 `claude-vps` 启动 `chat`，也支持 `claude-vps status` / `diagnose --live` / `--help` |
-| CodexHost 插件 | 继续使用 `v1.2.1` 的插件和安装说明 |
+| T3 原生（1.0.0–1.2.1） | `pwsh -NoProfile -File .\install.ps1 -T3Only -Uninstall` |
+| ACP（1.1.0–1.2.1） | `pwsh -NoProfile -File .\install.ps1 -AcpOnly -Uninstall` |
+| CodexHost（1.0.0–1.2.1） | `pwsh -NoProfile -File .\install.ps1 -Disable` |
 
-[安装指南](docs/SETUP.md) · [ACP 配置](docs/ACP.md#v2-安装与客户端配置) · [从旧版迁移](docs/COMPATIBILITY.md) · [v1.2.1 源码及安装说明](https://github.com/Barometer-2002/t3-claude-vps/tree/v1.2.1)
+[旧版迁移、数据保留和回退](docs/COMPATIBILITY.md)
 
-## 连接与工作区
+---
 
-- `configure` 将配置保存在 `%USERPROFILE%\.claude-vps\v2\config.json`。VPS 上默认安装到 `~/.claude-vps/v2`。可用 `--remote-node`、`--remote-claude` 指定非交互 Shell 能访问的可执行文件。
-- `sshRoutes` 支持 SSH 别名，以及 `direct`、`cloudflared` 和无认证 `socks5` 路由。会话在建立前可切换路由。`configure --ssh-mux` 启用本机 SSH 复用守护，供远端已部署对应模块的会话使用。[连接配置](docs/CONFIGURATION.md#v2-连接配置)
-- `windows-workspace` 统一暴露 5 个文件工具：`read`（单读、1–32 文件批读、多编码、hex、图片与 PDF 文本/渲染页）、`grep`、`glob` 由私有 `fastctx.exe serve` 承接；`edit`（单块与原子 `edits[]`）与 `write` 保留 BOM/UTF-16/CRLF、输出 `sha256` 与 `unifiedDiff`、执行 Worktree 写锁与会话已读覆写校验（新建豁免）。
-- 终端执行保留 VPS 官方原生 **`Bash`**，经普通用户回环 `sshd.exe` + 反向 `-R` 隧道（含 `GatewayPorts` 非回环拒止）路由回 Windows，通过单引号 heredoc 调用 `device-pwsh`（PowerShell 7）与 `device-bash`（Git Bash），并由 Windows 侧 fail-closed `PreToolUse` 钩子执行本地 `Bash(...)` 权限规则，其余命令交 Claude 权限模式审查（见[配置](docs/CONFIGURATION.md)的 `allowVpsBash`）。会读 stdin 的命令在 PowerShell 里写 `$null | ...`，在 Git Bash 里写 `... < /dev/null`；需要在命令结束后继续运行的任务用 CIM `Win32_Process.Create` 脱离会话（`Start-Process` 启动的进程会随会话结束被终止）。[运维与故障排查](docs/OPERATIONS.md#v2-诊断与恢复)
-- 本机 Claude MCP 配置支持 stdio、Streamable HTTP 和 SSE，凭据留在 Windows；同时在自有路由与宿主 SDK 转发两层屏蔽聚合 MCP（如 `magpie`）中重复的 `fastctx__*`、`terminator` 文件/命令工具与 `run_code`。钩子在 Windows 执行，`Stop`、`PreCompact` 等回调可读取同步到本地的 transcript。
+## 日常管理
 
-## 状态与回滚
-
-| 操作 | 命令 |
+| 操作 | 在 v2 解压目录运行 |
 | --- | --- |
-| 查看安装和注册信息 | `node .\src\cli\manage.mjs status` |
-| 验证本机或两端 | `node .\src\cli\manage.mjs diagnose`，可加 `--live` 检查 VPS relay 与 Claude 登录状态 |
-| 升级两端 | 重新运行 `.\install.ps1` 并选择原接入方式。ACP 客户端改用安装结果中的新命令 |
-| 恢复原 T3 Provider 注册 | `node .\src\cli\manage.mjs rollback` |
-| 卸载本机桥接并恢复此前的 T3 注册 | 双击 `uninstall.cmd`，或运行 `.\uninstall.ps1` |
+| 查看安装状态 | `node .\src\cli\manage.mjs status` |
+| 诊断 Windows、VPS 和 Claude 登录状态 | `node .\src\cli\manage.mjs diagnose --live` |
+| 恢复此前的 T3 Provider 注册 | `node .\src\cli\manage.mjs rollback` |
+| 卸载本机 v2 | 双击 [uninstall.cmd](uninstall.cmd)。 |
 
-[架构说明](docs/ARCHITECTURE.md) · [重构实施计划](docs/IMPLEMENTATION-PLAN.md) · [贡献指南](CONTRIBUTING.md) · [安全说明](SECURITY.md) · [第三方声明](NOTICE)
+[运维与排障](docs/OPERATIONS.md)
 
-本项目 fork 自 [vv-get-ti/claude-vps-bridge](https://github.com/vv-get-ti/claude-vps-bridge)，采用 [LGPL-3.0-only](LICENSE)。
+---
+
+## 文档导航
+
+- **架构与安全** · [架构说明](docs/ARCHITECTURE.md) · [安全说明](SECURITY.md)
+- **安装与配置** · [安装指南](docs/SETUP.md) · [配置参考](docs/CONFIGURATION.md) · [迁移说明](docs/COMPATIBILITY.md)
+- **客户端使用** · [T3 Code](docs/T3CODE.md) · [ACP v1](docs/ACP.md) · [附件与本机媒体](docs/ATTACHMENTS.md)
+- **运维与开发** · [运维与排障](docs/OPERATIONS.md) · [常见问题](docs/FAQ.md) · [贡献指南](CONTRIBUTING.md)
+
+---
+
+本项目 fork 自 [vv-get-ti/claude-vps-bridge](https://github.com/vv-get-ti/claude-vps-bridge)，采用 [LGPL-3.0-only](LICENSE)。[变更记录](CHANGELOG.md)

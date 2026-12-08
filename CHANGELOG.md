@@ -19,8 +19,8 @@
 - 反向转发守卫改为失败关闭：只要转发端口在 `/proc/net/tcp[6]` 中监听在非回环地址，或无法核验，就拒绝启动。
 - 启用 SSH 复用时，会话沿实际命中的 SSH 路由建立独立的终端反向隧道，在隧道验证通过后启动 Claude 会话。`chat` 也沿准备会话使用的路由打开终端。
 - 移除 `runner.mjs`、`persistent-runner.mjs`、`media.mjs` 与 `push`/`pull`/`sftp`/`forward` 等自研路径；终端内文件写入不再持有 `withWriter` 写锁。
-- **行为变化**：`allowVpsBash` 默认开启。VPS 本地命令和非标准写法不再由桥接直接拒绝，交给 Claude 权限模式审查（仅在需要执行本地 `Bash(...)` 规则时保留严格检查）；同时提供原生 `Read` 读取传到 VPS 的文件和超长结果，模型可自行清理 VPS 上的缓存。
-- 提示词写明两点：两端传文件用单独的 `scp` 和 `device` 主机；终端内启动的进程随命令结束，需要常驻时经 WMI 加 `conhost.exe --headless` 启动，避免在桌面弹窗。
+- **默认执行范围**。`allowVpsBash: false`。VPS 原生 `Bash` 只接受受控设备命令，拦截 VPS 本地命令和 `scp / sftp`。原生 `Read` 只打开当前会话保存的工具输出和日志。显式放开 VPS 访问的权限影响见 [安全说明](SECURITY.md)。
+- 默认会话提示词说明 Windows 工作区与设备终端的使用方式。只有显式开启 VPS 访问时，才提示跨机传档方式。
 
 **权限**
 

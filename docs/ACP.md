@@ -2,7 +2,7 @@
 
 ## v2 安装与客户端配置
 
-ACP 安装需要 Node.js 24 或更高版本和 npm。在 Windows 上完成 [v2 快速开始](../README.md#快速开始) 的 SSH 和配置步骤，再从源码根目录安装。若只使用 ACP，可追加 `--skip-t3`。
+ACP 安装需要 Node.js 24 或更高版本和 npm。在 Windows 上完成 [安装指南](SETUP.md) 的 SSH 和配置步骤，再从源码根目录安装。若只使用 ACP，可追加 `--skip-t3`。
 
 ```powershell
 node .\src\cli\manage.mjs install --with-acp

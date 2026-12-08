@@ -17,7 +17,7 @@ Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{ Comma
 ```
 
 - `chat` 1× 模式默认通过会话回环 HTTP 端点的 `PreToolUse` 命令钩子执行同一套 Windows 策略；若无钩子，默认**不**暴露 `device-*` 别名（仅在显式传 `--unsafe-terminal` 或配置 `allowUnsafeChatTerminal: true` 时启用，并打印无规则校验警告）。
-- 偶发跨机传档可直接使用系统 `scp`/`sftp` 配合会话 `device:` 别名。
+- 默认拒绝 `scp / sftp`。需要排查桥接并显式开启 `allowVpsBash: true` 时，按 [配置与权限说明](CONFIGURATION.md#v2-连接配置) 评估 VPS 访问范围。
 
 `node .\src\cli\manage.mjs rollback` 可单独恢复先前的 T3 Provider 注册。需要同时移除本机启动器和版本目录时，使用 [卸载引导](SETUP.md#4-卸载或恢复原有-t3-注册)。远端版本目录由 VPS 单独管理。
 
