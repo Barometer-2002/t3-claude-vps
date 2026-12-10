@@ -8,7 +8,7 @@ import { promisify } from 'node:util';
 const root = fileURLToPath(new URL('../', import.meta.url));
 const exec = promisify(execFile);
 const required = [
-  'NOTICE', 'install.cmd', 'install.ps1', 'uninstall.cmd', 'uninstall.ps1', 'docs/AGENT-INSTALL.md',
+  'NOTICE', 'install.cmd', 'install.ps1', 'uninstall.cmd', 'uninstall.ps1', 'docs/SETUP.md',
   'src/shared/wire.mjs', 'src/remote/relay.mjs', 'src/core/ssh.mjs', 'src/core/project.mjs', 'src/core/context.mjs', 'src/core/hooks.mjs',
   'src/core/workspace.mjs', 'src/core/fastctx.mjs', 'src/core/bash-policy.mjs', 'src/core/windows-ssh.mjs', 'src/core/git-bash.mjs',
   'src/core/prepare-ssh.ps1', 'src/core/component-host.ps1', 'src/core/mcp.mjs', 'src/t3/bridge.mjs',

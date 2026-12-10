@@ -65,7 +65,7 @@ ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes my-linux-host 'command -v n
 .\install.ps1 -SshHost my-linux-host -Mode T3
 ~~~
 
-也可以把安装交给 Agent，见 [Agent 安装指南](docs/AGENT-INSTALL.md)。
+也可以[交给 Agent 执行安装](docs/SETUP.md#交给-agent-执行)。
 
 **验证**
 
@@ -87,11 +87,10 @@ T3 Code 已打开时先重新加载客户端。在 Windows 测试项目里创建
 | 文档 | 内容 |
 | --- | --- |
 | [安装与使用](docs/SETUP.md) | 环境、SSH、安装、T3 / ACP / 独立终端的使用、图片与 PDF 读取、从 1.x 迁移、卸载 |
-| [Agent 安装指南](docs/AGENT-INSTALL.md) | 交给 Agent 执行安装和卸载时使用 |
 | [配置参考](docs/CONFIGURATION.md) | 连接配置、权限开关、本机 MCP |
 | [运维与排障](docs/OPERATIONS.md) | 诊断、升级、已知问题、常见问题 |
 | [架构说明](docs/ARCHITECTURE.md) · [安全说明](SECURITY.md) | 模块分工与信任边界 |
-| [验收记录](docs/IMPLEMENTATION-PLAN.md) · [贡献指南](CONTRIBUTING.md) · [变更记录](CHANGELOG.md) | 开发与发布 |
+| [贡献指南](CONTRIBUTING.md) · [变更记录](CHANGELOG.md) | 开发与发布 |
 
 ---
 

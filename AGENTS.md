@@ -40,6 +40,5 @@
 ## 5. 文档入口
 
 - 架构与模块归属：[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
-- 当前重构实施计划与门禁：[docs/IMPLEMENTATION-PLAN.md](docs/IMPLEMENTATION-PLAN.md)
 - 安全边界与漏洞披露：[SECURITY.md](SECURITY.md)
-- 贡献与检查方式：[CONTRIBUTING.md](CONTRIBUTING.md)
+- 贡献、检查与发布前验收：[CONTRIBUTING.md](CONTRIBUTING.md)

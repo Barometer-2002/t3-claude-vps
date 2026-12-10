@@ -27,4 +27,11 @@ node scripts/check-public.mjs --staged
 git diff --cached --check
 ```
 
+## 发布前验收
+
+- 文件层：单读与批读、非 UTF-8 编码、中文搜索、未读或已变更文件拒绝覆盖、`edits[]` 原子性、超 16 MiB 时返回可重试错误且会话不断开。
+- 终端层：`device-pwsh` / `device-bash` 的中文与空格路径、退出码、stdin；VPS 本机命令与 `scp` / `sftp` 被拒绝；heredoc 内命中本地 `deny` / `ask` / `allow`。
+- 安装：`manage.mjs install` 后 `diagnose --live` 通过。
+- 客户端：在 `approval-required` 模式下让 Claude 改一个三行样例的第二行，人工确认审批卡片和 Diff，并核对落盘内容。
+
 CI 在 Windows 和 Linux 上执行静态和公开内容检查，并在 Windows 编译启动器。源码、隔离安装、升级到 VPS 后的状态和客户端验收分别记录。

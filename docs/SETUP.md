@@ -43,7 +43,15 @@ ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes my-linux-host 'command -v n
 - 已有旧版安装时，先看 [第 5 节](#5-从-1x-迁移)。
 - 诊断通过后，按下一节用准备好的本地测试文件验证实际客户端。
 
-将安装或卸载交给 Agent 时，使用 [Agent 安装指南](AGENT-INSTALL.md)。
+### 交给 Agent 执行
+
+让 Agent 安装或卸载时，要求它按本文执行，并遵守以下约束。
+
+- 优先复用现有桥接配置（可省略 `-SshHost`）。确定不了目标时只确认 VPS 的 SSH 别名。VPS 上的 Claude 账号登录由设备所有者完成。
+- 安装会切换 T3 Provider 的启动路径，正在运行的桥接会话可能中断，执行前先确认或告知。非交互执行加 `-Yes`。
+- 遇到同名 T3 Provider 的所有权冲突，先核对来源和原启动路径，用户确认接管后才用 `-ConfirmTakeover`。
+- 卸载需要用户明确要求，删除连接配置（`-RemoveConfig`）需另行授权。卸载后用 `node .\src\cli\manage.mjs status` 核对。
+- 报告分源码、隔离测试、已安装运行环境、真实客户端四层，只写实际执行过的检查。
 
 ## 4. 客户端使用
 
