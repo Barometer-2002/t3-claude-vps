@@ -1,98 +1,159 @@
-# 架构说明
+# 设计说明
 
-本文档是 1.3 架构的唯一说明。目录名里的 `v2` 指安装目录代际，不是版本号。
+本文说明 1.3 重写后的设计：为什么这么分、一次会话怎么走、各条边界在哪里。安全边界的完整条目见 [安全说明](../SECURITY.md)。目录名里的 `v2` 指安装目录代际，不是版本号。
 
-## 1. 总体结构
+## 1. 目标与取舍
 
-1.3 把文件和终端分成两条执行路径。文件工具经过 Windows 侧的 `windows-workspace` 调用，终端通过 Claude Code 原生 `Bash` 和独立的 SSH 反向转发回到 Windows。T3 和 ACP 的协议适配与 `chat` 的交互环境共用本地配置、策略和工具实现。
+目标是让本机的 T3 Code 和任意 ACP 客户端把它当成一个 Claude Code 来用，同时做到三件事：项目在本机操作，本机的 Claude 配置继续生效，只有思考和决策在 VPS。因此按层切分：
 
-账号登录态与唯一官方 Claude Code 决策层运行在**单租户个人 Linux VPS**；项目文件、统一工具封装、本地规则/Hooks、外部 MCP 与前端适配运行在 **Windows 本机**。
+- **交互层（Windows）**：客户端协议、审批、卡片与 Diff。
+- **决策层（VPS）**：账号登录态和官方 Claude Code，位于单租户个人 Linux VPS。
+- **执行层（Windows）**：项目文件、工具、权限规则、Hooks 和 MCP。
+
+切分点选在 Claude Code 自身的交互接口（`stream-json`、MCP、审批控制请求、Hooks），不在模型 API 上做反向代理：与 Anthropic 通信的只有 VPS 上的官方进程，Windows 不需要登录 Claude。
+
+另一条原则是复用：能直接用的开源实现就不重写，自研部分只做衔接。
+
+1.2.1 在两端用 Python 和 Node 自己实现读、搜、媒体处理、命令任务和断线续传。1.3 改为能复用就复用，两端只用 Node，各项能力只保留一个实现。
+
+| 决定 | 换来什么 | 付出什么 |
+| --- | --- | --- |
+| 读、搜、Glob、图片、PDF 交给本机 `fastctx.exe` | 不再维护扫描、编码识别和媒体暂存代码 | 需另装 fastctx；超过 16 MiB 的单张图片不再自动压缩 |
+| 命令用 Claude 原生 `Bash`，经 SSH 反向转发到本机回环 `sshd` | 模型使用熟悉的工具；取消、退出码、流式输出由 SSH 和 shell 处理 | 没有任务管理器：命令结束即回收子进程；终端内写文件不受写锁保护 |
+| 不再限制在项目根目录内 | 临时文件、跨仓库、下载目录可直接读写 | 文件工具的范围等于当前 Windows 用户权限，靠权限规则和审批收窄 |
+| 断线即结束会话，不做续传 | 没有请求账本和游标恢复 | 中断的写入或命令结果需要人工核对，再用 `--resume` 继续对话 |
+| 只保留 T3、ACP、`chat` 三个入口 | 一套本机执行层 | CodexHost 插件停留在 1.2.1 |
+
+## 2. 总体结构
 
 ```mermaid
-flowchart TB
-    subgraph L1["L1 · Windows 前端镜像层"]
-        T3["T3 Code (stream-json)"]
-        ACP["ACP v1 客户端"]
-        CHAT["1x 交互终端 (claude-vps chat)"]
-        ADAPT["src/t3/adapter.mjs + bridge.mjs"]
-        ACPW["acp/ + acp-session-mirror.mjs"]
-        T3 <--> ADAPT
-        ACP <--> ACPW <--> ADAPT
+flowchart LR
+    subgraph WIN["Windows"]
+        HOST["T3 Code / ACP 客户端"]
+        LAUNCH["启动器 + src/t3/bridge.mjs"]
+        ADAPT["adapter.mjs\n协议适配 · 审批 · 卡片"]
+        LOCAL["工具与策略\npermissions · hooks · context"]
+        FILES["windows-workspace\nfastctx: read/grep/glob\nedit/write"]
+        MCP["本机 MCP 路由"]
+        SSHD["回环 sshd.exe\npwsh / Git Bash"]
+        HOST <--> LAUNCH <--> ADAPT <--> LOCAL
+        LOCAL --> FILES
+        LOCAL --> MCP
     end
-
-    subgraph L2["L2 · Windows 统一薄封装层"]
-        FACADE["统一契约与策略\npermissions · project · context · hooks · transcripts\n16 MiB 帧预算 · withWriter 写锁 · 聚合去重"]
-        FASTCTX["内置 fastctx.exe serve\nread(1-32批读/编码/hex/图/PDF) · grep · glob"]
-        WRITE["极薄 edit(edits[]) + write\nBOM/CRLF · unifiedDiff · 覆写保护"]
-        SSHD["CCDT 回环 sshd.exe\n127.0.0.1 · 一次性密钥 · Job Object\npwsh · Git Bash · sftp-server"]
-        EXT["外部特殊 MCP (按需)\nLSP · 浏览器 · 记忆 · 文档"]
-        FACADE --> FASTCTX
-        FACADE --> WRITE
-        FACADE --> EXT
-    end
-
-    subgraph NET["传输层 (Windows ↔ VPS)"]
-        SSH["OpenSSH + 可选 ssh-mux\n反向 -R 隧道 (带 GatewayPorts 回环检查)\n· 终端 sshd 端口 (mux 开启时走独立同路由连接)\n· chat 模式 HTTP MCP 端口"]
-    end
-
-    subgraph VPS["VPS 思考决策层 (单租户个人 VPS)"]
-        RELAY["src/remote/relay.mjs (零依赖)\n0700 会话目录 · 0600 ssh_config/私钥 · PID 感知清理"]
-        CLAUDE["官方 Claude Code CLI\n保留原生 Bash / 规划 / 问答 / 子代理 / 联网 / ToolSearch\n禁用 VPS 本地 Edit/Write/Glob/Grep/NotebookEdit，Read 仅限本会话输出"]
+    subgraph VPS["个人 Linux VPS"]
+        RELAY["relay.mjs（零 npm 依赖）"]
+        CLAUDE["官方 Claude Code"]
         RELAY <--> CLAUDE
-        CLAUDE -->|"原生 Bash: ssh device-pwsh/bash <<'EOF'"| SSH
     end
-
-    ADAPT <--> FACADE
-    ADAPT <==> SSH <==> RELAY
-    SSH <--> SSHD
-    CHAT <-->|"PTY 与回环 HTTP（MCP / Hook）"| SSH
-    CHAT <--> FACADE
+    LAUNCH <==>|"SSH：JSON 帧"| RELAY
+    CLAUDE -->|"ssh device-pwsh / device-bash\n经反向 -R 隧道"| SSHD
 ```
-
----
-
-## 2. 模块归属
-
-| 层面 | 模块 | 职责 |
-| --- | --- | --- |
-| **前端镜像 (L1)** | `src/t3/adapter.mjs`、`src/t3/bridge.mjs` | `stream-json` 双向协议适配、原生工具卡片与 `structuredPatch` Diff、混合媒体内容块直通、额度事件、实时插话、热切模型 |
-| **ACP 入口 (L1)** | `acp/claude-vps-acp.mjs`、`acp/session-mirror.mjs`、`acp/workspace-presenter.mjs`、`src/remote/acp-session-mirror.mjs` | ACP v1 stdio 包装、客户端能力收窄、隔离会话镜像与历史卡片呈现 |
-| **交互终端 (L1)** | `src/cli/interactive.mjs` | `claude-vps chat` 1× 交互式终端（清除继承的 `CLAUDE_CODE_ENTRYPOINT` / `CLAUDE_AGENT_SDK_*`） |
-| **文件只读/媒体封装 (L2)** | `src/core/fastctx.mjs` | 私有拉起本机 `fastctx.exe serve`（`MIT OR Apache-2.0`），在统一 `windows-workspace` 命名空间下提供 `read`、`grep`、`glob`（关闭 `replace`），维护规范化路径已读记录与 16 MiB 完整帧预算 |
-| **文件写入 (L2)** | `src/core/workspace.mjs`、`src/core/task-coordination.mjs`、`src/core/atomic-file.mjs` | 极薄 `edit`（单块与原子 `edits[]`）+ `write`（新建/覆盖、BOM/CRLF 保留、Worktree 写锁、已读覆写保护、T3 `unifiedDiff`） |
-| **终端执行 (L2)** | `src/core/windows-ssh.mjs`、`src/core/git-bash.mjs`、`src/core/prepare-ssh.ps1`、`src/core/component-host.ps1` | 移植自 `cc-desk-tunnel`（`Apache-2.0`，保留 `NOTICE`）：普通用户回环 `sshd.exe`、单 SID DACL、一次性 Ed25519 密钥、Job Object 进程树回收、孤儿目录清扫 |
-| **本地策略与环境 (L2)** | `src/core/permissions.mjs`、`src/core/project.mjs`、`src/core/context.mjs`、`src/core/hooks.mjs`、`src/core/transcripts.mjs` | `deny → ask → allow` 权限、`PreToolUse` `Bash` 检查与 heredoc 正文校验、`.claude/` 规则/Skills/Commands 展开、本地 Hook 回调与 transcript 同步 |
-| **MCP 路由 (L2)** | `src/core/mcp.mjs`、`src/core/mcp-http.mjs` | 本地 Stdio/HTTP/SSE MCP 代理、凭据隔离、聚合 MCP 重复工具过滤（`fastctx__*`、`terminator` 文件/命令、`run_code`）、`chat` 回环 HTTP 桥 |
-| **传输与中继** | `src/core/ssh.mjs`、`src/core/ssh-mux.mjs`、`src/core/socks-connect.mjs`、`src/shared/wire.mjs`、`src/shared/mux-streams.mjs`、`src/remote/relay.mjs`、`src/remote/ssh-mux-server.mjs` | SSH 多线容灾（建连前切换、建连后不重放）、可选 mux 复用、反向 `-R` 隧道与回环检查、VPS 零依赖 relay 与临时 `ssh_config` 生成 |
-| **安装与诊断** | `src/cli/manage.mjs`、`src/launcher/launcher.cs`、`src/core/config.mjs` | 原子版本发布与回滚、Windows 启动器编译自检、T3 注册、`diagnose --live`（含 `fastctx` 与 `sshd.exe` 检查） |
-
----
 
 ## 3. 文件与终端如何分工
 
 | 调用 | 执行与审批 | 退出后的行为 |
 | --- | --- | --- |
-| `read / grep / glob` | Windows 工作区经私有 `fastctx.exe serve` 读取项目内容，原生媒体结果沿桥接返回。 | 随会话关闭本机工具进程。 |
-| `edit / write` | Windows 工作区校验项目路径、审批与覆写条件，通过 Worktree 写锁更新文件。 | 本机文件保留改动，返回哈希与 Diff。 |
-| 原生 `Bash` | 本地策略校验设备别名和脚本，再经反向转发交给 Windows 回环 `sshd.exe`。`chat` 使用会话回环 HTTP Hook。 | 会话的 Job Object 回收子进程。通过终端直接写文件时，由 shell 自己执行，工作区写锁仅覆盖文件工具。 |
+| `read / grep / glob` | MCP 请求回到 Windows，经私有 `fastctx.exe serve`（关闭 `replace`）读取。 | 随会话关闭本机工具进程。 |
+| `edit / write` | 校验权限与覆写条件，持 Git Worktree 写锁，原子改名落盘。 | 本机保留改动，返回 SHA-256 与 Diff。 |
+| 原生 `Bash` | 本机策略校验设备别名和脚本正文，再经反向转发交给回环 `sshd.exe`。 | Job Object 回收整棵进程树。 |
 
-默认 `allowVpsBash: false`。VPS 原生 `Bash` 只接受受控设备命令，原生 `Read` 仅用于取回当前会话保存的输出。开启 VPS 访问的影响见 [安全说明](../SECURITY.md)。旧版任务运行器、媒体暂存和 CodexHost 插件接入保存在 1.x。版本迁移见 [兼容性说明](SETUP.md#5-从-1x-迁移)。
+写入保护：覆盖已有文件前，本会话必须读过它，且之后没有被外部改过（按规范化路径、修改时间、大小）；可另传 `expectedHash`。沿用原文件的编码、BOM 和换行风格。`edits[]` 任一块匹配失败则整体不写。
 
-## 4. 暂未实施
+默认 `allowVpsBash: false`：VPS 上的原生 `Bash` 只接受设备命令，原生 `Read` 只用于取回本会话保存的输出。Claude 在 VPS 上的 `Edit/Write/Glob/Grep` 不提供给模型。
 
-以下能力暂未实施，后续按需单独立项：
+## 4. 一次会话的生命周期
 
-- 用 `ssh2` 替换自研 `ssh-mux.mjs` + `ssh-mux-server.mjs`（1,061 行）
+`src/t3/bridge.mjs` 的顺序如下。
+
+1. **读取本机状态**：生成项目身份（`machine-id` + 规范化路径的哈希），快照 `CLAUDE.md`、规则、Skills、Commands、Agents、权限和 MCP 配置。
+2. **启动终端**：普通用户权限起一个只监听 `127.0.0.1` 的 `sshd.exe`，生成一次性 Ed25519 密钥。
+3. **连接 VPS**：按 `sshRoutes` 顺序选路，附加 `-R` 隧道。启动前检查转发端口只监听回环地址，查不了就拒绝启动。启用 mux 时隧道走同一路由上的独立 SSH 连接。
+4. **握手**：中继检查 Claude Code ≥ 2.1.0，回报版本与能力。
+5. **启动 Claude**：Windows 发 `start` 帧（项目身份、CLI 参数、权限、MCP 名称、提示词、终端密钥）。中继在 `~/claude-vps-workspaces/` 下准备项目目录，建 0700 的会话目录写入 `ssh_config`、私钥、`settings.json`（关闭自动记忆）和提示词，然后启动 `claude`。
+6. **转发回合**：双向转发 `stream-json`。适配器在中间处理审批、Hooks、MCP 请求和工具卡片。
+7. **退出**：任一端结束即收尾，删除 VPS 会话目录，关闭本机 `sshd` 和 MCP 子进程。残留目录超过 24 小时且属主进程已退出时回收。
+
+项目目录通过 `.windows-project.json` 绑定机器、项目和路径，同一项目复用目录，`--resume` 因此能找到历史。
+
+## 5. 链路协议
+
+一条 SSH 连接上按行传 JSON 帧，单帧上限 16 MiB，超限的 MCP 响应只让该次调用返回错误。
+
+| 方向 | 帧 | 用途 |
+| --- | --- | --- |
+| 双向 | `handshake` | 协议版本；中继附带 CLI 版本与能力 |
+| Windows → VPS | `start`、`claude_in`、`transcript_read`、`stop` | 启动、转发输入、按字节范围取转录、结束 |
+| VPS → Windows | `claude_out`、`claude_err`、`transcript_chunk`、`exit`、`error` | 输出、日志、转录分块、退出与错误 |
+
+`transcript_read` 只接受本会话 Hook 引用过、且位于 Claude 项目目录下的 `.jsonl`。
+
+## 6. 工具调用与权限
+
+一次工具调用要过三层。
+
+1. **工具面**：VPS 只给模型一组固定的原生工具（提问、联网、待办与任务、计划模式、`ToolSearch`、子代理，以及受限的 `Bash` / `Read`），文件工具和外部 MCP 全部指回 Windows。宿主下发的 MCP 服务也换成回调桩，调用回到本机执行。
+2. **本机规则**：`.claude/settings*.json` 按 `deny → ask → allow` 判定。`Read(...)`、`Edit(...)` 等原生规则映射到工作区工具，路径规则同时匹配请求路径和解析后的真实路径；无法解析的模式退回整工具 `ask`。`Bash(...)` 规则匹配 heredoc 正文，这是静态文本分析，不是沙箱。
+3. **客户端审批**：`ask` 在 T3 / ACP 里弹审批卡片，60 秒不答按拒绝。其余按当前权限模式由 Claude Code 处理。客户端在 `initialize` 之前发消息会被拒绝，因为此时本机 `PreToolUse` 还没注册。
+
+`T3_MCP_ALLOW_TOOLS` / `T3_MCP_DENY_TOOLS` 约束 T3 内置 MCP。外部聚合 MCP 里与内置能力重叠的工具，在列出和调用两处过滤。
+
+## 7. 本机环境装配
+
+- **规则**：用户、祖先目录和项目的 `CLAUDE.md` / 规则在首轮注入；按路径限定或子目录里的规则，在首次碰到匹配文件时注入，此时同批的写入会被打回要求重试。压缩或清空后重新加载。
+- **Skills / Commands / Agents**：提示词只给名称、简述和路径。`/name` 在本机展开后发出。
+- **Hooks**：只支持命令型。由 VPS 上的 Claude Code 决定何时触发，在 Windows 执行（默认 Git Bash，可指定 PowerShell）。需要 `transcript_path` 时先把转录增量镜像到本机。
+- **MCP**：Windows 本机按层合并配置，支持 stdio、Streamable HTTP、SSE，见 [配置参考](CONFIGURATION.md#本机-mcp)。
+- **额度显示**：回合结束时向 CLI 查询用量，补发 5 小时与 7 天事件。
+
+## 8. 另外两个入口
+
+- **ACP v1**：`acp/` 包装锁定版本的官方适配器，去掉客户端的 `fs` / `terminal` 能力，仍通过同一个 Windows 启动器。会话列表、加载、分叉依靠按项目隔离的本机镜像，需要时与 VPS 同步。
+- **`chat`**：`src/cli/interactive.mjs` 在 VPS 开交互终端，本机起回环 HTTP 服务承接 MCP 和 `PreToolUse` 钩子。挂不上钩子时默认不提供 `device-*`。
+
+## 9. 失败语义与数据位置
+
+选路只发生在建连阶段。会话中途断开不重放任何请求，结果未知的写入和命令需要先核对。
+
+| 数据 | 位置 |
+| --- | --- |
+| 项目文件、写锁、身份、转录镜像 | Windows |
+| 对话记录 | VPS 的 `~/.claude/projects/` |
+| 账号凭据 | 仅 VPS |
+| 本机 MCP 的认证头、环境变量、子进程 | 仅 Windows |
+| 终端一次性私钥 | 随 `start` 帧送到 VPS 会话目录（0600），会话结束删除 |
+| 工具返回的内容 | 经 VPS 进入模型上下文 |
+
+## 10. 模块归属
+
+| 层面 | 模块 | 职责 |
+| --- | --- | --- |
+| 协议适配 | `src/t3/adapter.mjs`、`bridge.mjs` | `stream-json` 双向适配、卡片与 Diff、审批、会话装配 |
+| 文件 | `src/core/fastctx.mjs`、`workspace.mjs`、`task-coordination.mjs`、`atomic-file.mjs` | 读搜封装、已读记录、编辑写入、写锁 |
+| 终端 | `src/core/windows-ssh.mjs`、`git-bash.mjs`、`prepare-ssh.ps1`、`component-host.ps1`、`bash-policy.mjs` | 回环 `sshd`、ACL 与进程回收、命令检查 |
+| 策略与环境 | `src/core/permissions.mjs`、`project.mjs`、`context.mjs`、`hooks.mjs`、`transcripts.mjs` | 权限、规则快照与注入、Hooks、转录 |
+| MCP | `src/core/mcp.mjs`、`mcp-http.mjs` | 本机代理、去重、`chat` 的 HTTP 桥 |
+| 传输 | `src/core/ssh.mjs`、`ssh-mux.mjs`、`socks-connect.mjs`、`src/shared/`、`src/remote/` | 选路、复用、帧协议、中继 |
+| 入口与安装 | `acp/`、`src/cli/`、`src/launcher/`、`src/core/config.mjs` | ACP、`chat`、安装回滚诊断、启动器 |
+
+依赖方向：`src/core/` 不反向导入 `src/t3/`、`src/cli/`、`src/remote/`；`src/remote/relay.mjs` 只依赖 Node 内置模块和 `wire.mjs`，部署时单独复制到 VPS。
+
+## 11. 暂未实施
+
+- 用 `ssh2` 替换自研 `ssh-mux.mjs` + `ssh-mux-server.mjs`（约 1,060 行）
 - 从 `src/t3/adapter.mjs` 拆出独立 `SessionController`
-- 跨进程共享 MCP Hub（命名管道 + HMAC，参考 `cc-desk-tunnel`）
-- Auto Memory 目录 Windows 本地双向托管
-- WSS 443 传输层与 30–60s 断线帧序号 ACK 续流
-- 默认内置 LSP MCP（当前可通过常规 MCP 配置按需挂载）
+- 跨进程共享 MCP Hub
+- Auto Memory 目录的 Windows 本地托管
+- WSS 443 传输与断线续流
+- 默认内置 LSP MCP（可通过常规 MCP 配置挂载）
 
----
+## 12. 第三方复用
 
-## 5. 第三方开源复用
+| 项目 | 复用方式 |
+| --- | --- |
+| [claude-vps-bridge](https://github.com/vv-get-ti/claude-vps-bridge) `0.14.1` | 上游，本仓库由它 fork，遵循 [LICENSE](../LICENSE)（`LGPL-3.0-only`） |
+| [CC Desk Tunnel](https://github.com/sun168567/cc-desk-tunnel) `479f0ee` | 改编代码：回环 `sshd.exe` 启动、Job Object 监管、Git Bash 查找和 `RemoteCommand` 别名布局（`Apache-2.0`，保留版权与 `NOTICE`） |
+| [fastctx](https://github.com/yc-duan/fastctx) | `read`、`grep`、`glob` 引擎，本机安装；工具说明文字改编自它 |
+| [claude-agent-acp](https://github.com/agentclientprotocol/claude-agent-acp) `0.113.0` | ACP 入口底下的适配器，按锁定版本安装 |
+| Win32-OpenSSH、PowerShell 7、Git for Windows | 运行时调用的 `sshd` 与 shell |
 
-- **`fastctx`**（`MIT OR Apache-2.0`）：提供 `read`、`grep`、`glob` 本地 Rust 执行引擎，由用户本机安装，不提交二进制进仓库。
-- **`cc-desk-tunnel`**（`Apache-2.0`，commit `479f0ee`）：移植 Windows 普通用户回环 `sshd.exe` 启动与 Job Object 监管脚本，保留版权与 `NOTICE`。
-- 仓库自身 fork 自 `vv-get-ti/claude-vps-bridge`，遵循 [LICENSE](../LICENSE)（`LGPL-3.0-only`）。
+除改编代码外，这些程序都不进仓库。许可明细见 [THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md)。

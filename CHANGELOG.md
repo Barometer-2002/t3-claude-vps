@@ -2,60 +2,79 @@
 
 本 fork 的发行记录从 1.0.0 开始。当前安装和迁移见 [安装指南](docs/SETUP.md) 与 [迁移说明](docs/SETUP.md#5-从-1x-迁移)。上一版的源码、文档和安装命令见 [v1.2.1](https://github.com/Barometer-2002/t3-claude-vps/tree/v1.2.1)。
 
-## 1.3.0-alpha.1（预发布候选）
+## 1.3.0-alpha.2（预发布）
 
-本版在 Windows 和 VPS 两端使用独立的 `.claude-vps/v2` 安装目录。试用时从同一份源码安装两端，迁移期间保留旧版安装与项目目录。CodexHost 插件继续使用 1.2.1。安装 ACP 需要 Windows Node.js 24+ 和 npm，T3 与 `chat` 的最低版本为 Node.js 22。[迁移说明](docs/SETUP.md#5-从-1x-迁移) · [安装指南](docs/SETUP.md)
+只改文档和署名，程序代码与 alpha.1 相同；功能变化见下面的 alpha.1。
 
-**文件与媒体**
+- README 重写：说明三层分工和终端、T3 Code、ACP 三种用法，单列用到的开源项目。
+- 设计说明、更新记录扩写；安全说明补充文件访问范围的取舍。
+- 第三方声明补上：`read` / `grep` / `glob` 的工具说明改编自 [fastctx](https://github.com/yc-duan/fastctx)。
+- 写明终端模式与本地原生的差别，其中**本机 Hooks 在终端模式下不执行**。终端入口尚未做真实验收。
 
-- 读、批读、搜索、Glob、图片与 PDF 统一由 `windows-workspace` 薄封装拉起的私有 `fastctx.exe serve` 提供（关闭 `replace`），不再自研文件扫描、编码猜测或媒体暂存。批读只登记响应中已实际返回的文件；`grep`/`glob` 的空 `path` 按项目根处理。
-- `edit`（单块与原子 `edits[]`）与 `write` 保留写锁、BOM/CRLF、T3 `unifiedDiff` 与已读覆写保护。落盘前检查编码后的 16 MiB 上限，大量 CRLF 匹配时按编辑位置顺序处理。
-- 外部 MCP 和宿主 SDK MCP 的响应超过桥接帧上限时，仅本次调用返回错误。`chat --no-mcp` 使用空 MCP 配置，提示词依据已启用的工作区工具生成。
+## 1.3.0-alpha.1（预发布）
 
-**终端**
+**1.3 是一次重写。** 两端的 Python 代码和 CodexHost 插件全部移除，只保留 Node 实现；相对 1.2.1 改动 170 个文件，删约 1.7 万行，增约 1 万行。设计与取舍见 [设计说明](docs/ARCHITECTURE.md)。它不能原地覆盖升级，需按 [迁移说明](docs/SETUP.md#5-从-1x-迁移) 安装到独立的 `.claude-vps/v2` 目录，可与 1.x 并存。
 
-- 改用 VPS 原生 `Bash`：Windows 本机回环 `sshd.exe` + 反向 `-R` 隧道，`device-pwsh` / `device-bash` 固定 `RemoteCommand` + 单引号 heredoc 传脚本（适配自 CC Desk Tunnel，Apache-2.0）。
-- `PreToolUse` 与 `can_use_tool` 对终端命令做设备别名白名单，并解析 heredoc 正文匹配本地 `Bash(...)` 规则：拒绝裸 `\r`；PowerShell `&` 作后台运算符切分；`if/then/for/do/!`、引号拼接的命令词、反斜杠与 PowerShell 别名（`rm`/`del`/`kill` 等）不再绕过 `deny`/`ask`。
-- 反向转发守卫改为失败关闭：只要转发端口在 `/proc/net/tcp[6]` 中监听在非回环地址，或无法核验，就拒绝启动。
-- 启用 SSH 复用时，会话沿实际命中的 SSH 路由建立独立的终端反向隧道，在隧道验证通过后启动 Claude 会话。`chat` 也沿准备会话使用的路由打开终端。
-- 移除 `runner.mjs`、`persistent-runner.mjs`、`media.mjs` 与 `push`/`pull`/`sftp`/`forward` 等自研路径；终端内文件写入不再持有 `withWriter` 写锁。
-- **默认执行范围**。`allowVpsBash: false`。VPS 原生 `Bash` 只接受受控设备命令，拦截 VPS 本地命令和 `scp / sftp`。原生 `Read` 只打开当前会话保存的工具输出和日志。显式放开 VPS 访问的权限影响见 [安全说明](SECURITY.md)。
-- 默认会话提示词说明 Windows 工作区与设备终端的使用方式。只有显式开启 VPS 访问时，才提示跨机传档方式。
+重写的方向是三层分开（交互与执行在 Windows，决策在 VPS）和直接复用现成实现：读与搜索改用 [fastctx](https://github.com/yc-duan/fastctx)，命令改用 Claude 原生 `Bash` 加 [CC Desk Tunnel](https://github.com/sun168567/cc-desk-tunnel) 的回环 `sshd` 做法，ACP 沿用 [claude-agent-acp](https://github.com/agentclientprotocol/claude-agent-acp)。
 
-**权限**
+### 升级前必读
 
-- 路径级文件规则（`Read(...)`、`Edit(...)`、`Write(...)`、`Glob(...)`、`Grep(...)`）可按路径拒绝或询问，支持 `//c/...`、`~/`、驱动器绝对路径、项目根相对路径与裸名；规则对符号链接、短文件名（8.3）等别名路径同样生效。不支持的模式（`[ ]`、`{ }`、`!`）退回整工具 `ask`。
+- **文件访问范围扩大。** 1.2.1 把读写限制在项目根目录内；1.3 的文件工具可访问当前 Windows 用户能访问的任何路径。需要收窄请配置 `Read(...)` / `Edit(...)` 权限规则。
+- **默认拒绝 VPS 本地命令和 `scp` / `sftp`。** 需要时设 `allowVpsBash: true`。
+- **断线不再续传。** 中途断开即结束会话，未返回结果的写入和命令需自行核对，再 `--resume`。
+- **没有任务管理器。** `run` / `job` 及 `reclaim` 取消，命令结束后子进程一并回收，常驻服务需用独立进程启动。
+
+### 移除
+
+- CodexHost 插件接入（继续使用 [v1.2.1](https://github.com/Barometer-2002/t3-claude-vps/tree/v1.2.1)）。
+- 工作区工具 `list`、`search`、`batch`、`media`、`run`、`job`；现在只有 `read`、`grep`、`glob`、`edit`、`write`。旧的 `list` / `search` / `media` 权限规则自动映射。
+- 超过 5 MiB 图片的自动压缩；首轮附带的目录树与 Git 状态摘要。
+- 环境变量 `CLAUDE_VPS_IMPORT_CLAUDE_MCP`、`CLAUDE_VPS_TRUSTED_MCP_SERVERS`、`CLAUDE_VPS_WORKSPACE_MCP`、`CLAUDE_VPS_WORKSPACE_SNAPSHOT`、`CLAUDE_VPS_ATTACHMENT_DIRS` 和 `CLAUDE_VPS_MEDIA_*`。`~/.claude.json` 里的 MCP 服务仍默认导入，要关闭某个服务请用覆盖层。
+
+### 依赖变化
+
+| | 1.2.1 | 1.3 |
+| --- | --- | --- |
+| Windows | Node 24+、Python 3.11+、ripgrep、PowerShell 7、OpenSSH 客户端 | Node 22+（ACP 24+）、PowerShell 7、OpenSSH **含 `sshd.exe`**、fastctx；`device-bash` 需 Git for Windows |
+| VPS | Node 24+、Python 3、Bash | Node 22+、Bash、Claude Code 2.1.0+ |
+
+### 文件与媒体
+
+- 读、批读、搜索、Glob、图片、PDF 与十六进制查看统一由私有 `fastctx.exe serve` 提供。批读只把实际返回的文件记为已读。
+- `edit`（单块与原子 `edits[]`）和 `write` 保留写锁、编码/BOM/CRLF、Diff 与覆写保护；覆盖已有文件前必须先读过且未被外部改动。
+- 单帧上限 16 MiB，超限的调用返回可重试错误，会话不断开。
+
+### 终端
+
+- 改用 Claude 原生 `Bash`：本机回环 `sshd.exe` + 反向 `-R` 隧道，`device-pwsh` / `device-bash` 以单引号 heredoc 传脚本（适配自 CC Desk Tunnel，Apache-2.0）。
+- 本机 `Bash(...)` 规则匹配 heredoc 正文，覆盖控制结构前缀、PowerShell 别名和拼接命令词。
+- 反向转发端口监听在非回环地址或无法核验时拒绝启动。
+- 启用 SSH 复用时，终端隧道沿实际命中的路由单独建立。
+
+### 权限与本机环境
+
+- 路径级文件规则可按路径拒绝或询问，对链接和 8.3 短文件名同样生效。
+- 本机命令型 Hooks 由 VPS 上的 Claude Code 触发、在 Windows 执行，需要时镜像会话转录。
+- 子目录和按路径限定的规则在首次访问匹配文件时注入。
 - ACP 拦截范围扩大到 `read_text_file`、`write_text_file`、`terminal`、`create_terminal`。
-- T3 和 ACP 通过本地适配器对工作区调用逐次判定权限。`chat` 正常挂接 `PreToolUse` 时，工作区的 `ask` 交给 Claude 原生交互，本地 HTTP MCP 派发点也执行 `deny`。
-- 仓库 `.mcp.json` 中的服务须通过 Windows 用户级配置批准后，才会载入桥接。
+- 仓库 `.mcp.json` 的服务须经 Windows 用户级配置批准。
 
-**安装与部署**
+### 安装与部署
 
-- 提供 Windows 安装和卸载引导，支持双击、PowerShell 参数及 Agent 执行。卸载恢复先前的 T3 Provider 注册，默认保留 Windows 连接配置与 VPS 部署。
-- `manage.mjs install` 在切换远端版本前校验 relay 协议。若本地尚未启用新启动器便失败，会沿实际部署路由检查 `current`，并在它仍指向本次部署时尝试恢复原目标。安装锁按持有进程判断占用，进程退出后可回收。
-- 本地安装包带上 `LICENSE`、`LICENSE-GPL-3.0`、`LICENSE-APACHE-2.0` 与 `NOTICE`。
-- 重新运行 `configure` 会保留已有的 v2 手工配置。`--ssh-host` 会更新主路由，保留已配置的备用路由。已配置的连接或受支持的旧版配置可提供默认 SSH 主机。
+- 提供 `install.cmd` / `uninstall.cmd` 引导和 `src/cli/manage.mjs`（配置、安装、诊断、回滚、卸载）。
+- 切换远端版本前校验中继协议，本地激活失败时尝试恢复原目标。
+- 默认会话关闭 Claude 的内置自动记忆。
 
-**ACP v1**
+### 许可
 
-- 并发同步会合并会话索引，同一编码目录下的会话按 Windows 项目路径区分。修改标题后，下次加载会重新核对会话内容。
-- 安装使用锁定的 ACP 运行时与 Windows 桥接启动器，Claude Code 运行于 VPS。
-- Windows 启动器完整转发 `auth status`，供 ACP 使用现有 VPS 登录状态。
+- 仓库仍为 LGPL-3.0-only。移植文件保留 Apache-2.0 归属，新增 `LICENSE-APACHE-2.0`、`NOTICE`。
 
-**许可**
+### 验收状态（2026-12-11）
 
-- 仓库仍为 LGPL-3.0-only。适配自 CC Desk Tunnel 的文件保留 Apache-2.0 归属头，新增 `LICENSE-APACHE-2.0`、`NOTICE` 与重写的 `THIRD_PARTY_NOTICES.md`。
-
-**文档**
-
-- 安装、配置、客户端和运维指南使用当前源码入口。旧版安装与运维指南保存在对应发行标签。
+- 通过：源码与公开内容检查（本地及 CI）；T3 `approval-required` 编辑的审批卡片与 Diff（人工确认）；默认配置拒绝 `scp` / `sftp`。
+- 部分通过：152 项本地隔离测试在 12-09 一次全过；12-11 复跑时单一环境内未全过，原因未查明。
+- 未执行：本版源码的完整重装验证；ACP 客户端验收。
 - 发布前验收项见 [贡献指南](CONTRIBUTING.md#发布前验收)。
-
-**验收状态**（截至 2026-12-11）
-
-- 通过：源码门禁；T3 `approval-required` 编辑的审批卡片与 Diff（人工确认）；默认配置拒绝 `scp` / `sftp`。
-- 部分通过：152 项隔离测试在 2026-12-09 一次全过；12-11 复跑时单一环境内未全过（SSH 派生进程与桌面会话各有不同失败项），原因未查明。
-- 未执行：当前源码的完整重装验证；现用安装未带 ACP。
 
 ## 1.2.1 · 2026-12-02
 

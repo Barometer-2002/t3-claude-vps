@@ -10,13 +10,15 @@ T3 Claude VPS 采用 [LGPL-3.0-only](LICENSE)，随附该许可引用的 [GPL v3
 
 改编文件继续保留其 Apache-2.0 声明；本项目其余部分按 LGPL-3.0-only 提供。
 
+`src/core/fastctx.mjs` 中 `read`、`grep`、`glob` 的工具说明与参数定义改编自 [fastctx](https://github.com/yc-duan/fastctx)（已删改）。
+
 ## 运行时调用的外部程序
 
 这些程序不在仓库内，也不随本项目分发，各自保留自己的许可：
 
 | 程序 | 用途 | 许可 |
 | --- | --- | --- |
-| fastctx | 本机读取、搜索、Glob（`fastctx serve`） | MIT OR Apache-2.0 |
+| [fastctx](https://github.com/yc-duan/fastctx) | 本机读取、搜索、Glob（`fastctx serve`） | 以所装版本为准（0.2.3 为 MIT OR Apache-2.0，0.2.6 为 Apache-2.0） |
 | Win32-OpenSSH | 本机回环 `sshd.exe`，承载 `device-*` 终端 | BSD 类许可 |
 | PowerShell 7 | `device-pwsh` 终端的 shell | MIT |
 | Git for Windows | `device-bash` 终端的 shell | GPL-2.0 及各组件许可 |

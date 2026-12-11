@@ -17,7 +17,9 @@ Adapted components:
 
 External software invoked at runtime (not bundled in this repository; each remains
 under its own license):
-- fastctx (MIT OR Apache-2.0) — invoked locally via `fastctx serve` for read/grep/glob.
+- fastctx (https://github.com/yc-duan/fastctx, Apache-2.0; some versions also MIT) —
+  invoked locally via `fastctx serve` for read/grep/glob. The tool descriptions in
+  src/core/fastctx.mjs are adapted from it.
 - Win32-OpenSSH (https://github.com/PowerShell/Win32-OpenSSH, BSD-style licenses).
 - PowerShell 7 (https://github.com/PowerShell/PowerShell, MIT License).
 - Git for Windows / Git Bash (GPLv2 and component licenses).
