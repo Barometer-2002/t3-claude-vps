@@ -3,12 +3,16 @@ import { existsSync as fsExistsSync } from 'node:fs';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { ErrorCode, MAX_FRAME_BYTES } from '../shared/wire.mjs';
 
 const windows = process.platform === 'win32';
 const MCP_PROTOCOL_VERSION = '2025-06-18';
 const RESPONSE_HEADROOM_BYTES = 256 * 1024;
 export const ALLOWED_FASTCTX_TOOLS = new Set(['read', 'grep', 'glob']);
+// fastctx 0.2.6 renamed `read`. The bridge keeps its own names and maps them per connection.
+const UPSTREAM_TOOL_NAMES = { read: ['read', 'inspect_local_file'], grep: ['grep'], glob: ['glob'] };
+const dependencyRoot = fileURLToPath(new URL('../../deps/', import.meta.url));
 
 const failure = (code, message) => Object.assign(new Error(message), { code });
 const invalid = message => failure(ErrorCode.INVALID_ARGUMENT, message);
@@ -198,10 +202,15 @@ export function createReadTracker({ baseDir }) {
   };
 }
 
+export function bundledFastctxPath(root = dependencyRoot) {
+  return path.join(root, 'node_modules', '@fastctx', `${process.platform}-${process.arch}`, 'bin', windows ? 'fastctx.exe' : 'fastctx');
+}
+
+// Uses the pinned copy only. A global fastctx is upgraded independently and can change its tools.
 export function resolveFastctxBinary({
   fastctxPath,
   env = process.env,
-  homeDir = env.USERPROFILE || os.homedir(),
+  bundledPath = bundledFastctxPath(),
   existsSync = fsExistsSync,
 } = {}) {
   const explicit = fastctxPath || env.CLAUDE_VPS_FASTCTX;
@@ -211,35 +220,10 @@ export function resolveFastctxBinary({
     }
     return { command: explicit, args: ['serve'], resolvedPath: explicit };
   }
-  const binaryName = windows ? 'fastctx.exe' : 'fastctx';
-  const candidates = [
-    path.join(homeDir, '.fastctx', 'bin', binaryName),
-  ];
-  if (windows && env.APPDATA) {
-    candidates.push(
-      path.join(env.APPDATA, 'npm', 'node_modules', 'fastctx', 'node_modules', '@fastctx', 'win32-x64', 'fastctx.exe'),
-      path.join(env.APPDATA, 'npm', 'node_modules', '@fastctx', 'win32-x64', 'fastctx.exe'),
-    );
-  }
-  for (const dir of String(env.PATH ?? env.Path ?? '').split(path.delimiter)) {
-    if (!dir) continue;
-    candidates.push(path.join(dir, binaryName));
-    if (windows) candidates.push(path.join(dir, 'fastctx.cmd'));
-  }
-  for (const candidate of candidates) {
-    if (!candidate || !existsSync(candidate)) continue;
-    if (windows && candidate.toLowerCase().endsWith('.cmd')) {
-      const launcher = path.join(path.dirname(candidate), 'node_modules', 'fastctx', 'launcher.js');
-      if (existsSync(launcher)) {
-        return { command: process.execPath, args: [launcher, 'serve'], resolvedPath: launcher };
-      }
-      return { command: env.ComSpec || 'cmd.exe', args: ['/d', '/s', '/c', candidate, 'serve'], resolvedPath: candidate };
-    }
-    return { command: candidate, args: ['serve'], resolvedPath: candidate };
-  }
+  if (existsSync(bundledPath)) return { command: bundledPath, args: ['serve'], resolvedPath: bundledPath };
   throw failure(
     ErrorCode.NOT_FOUND,
-    'fastctx binary not found. Install it with `npm install -g fastctx` or configure `fastctxPath`.',
+    `Bundled fastctx not found: ${bundledPath}. Reinstall the bridge, run \`npm ci --prefix deps\` in a source checkout, or configure \`fastctxPath\`.`,
   );
 }
 
@@ -265,7 +249,6 @@ export function createFastctxClient({
   cwd = process.cwd(),
   fastctxPath,
   env = process.env,
-  homeDir = env.USERPROFILE || os.homedir(),
   spawnImpl = spawn,
   existsSync = fsExistsSync,
   discoveryTimeoutMs = 5000,
@@ -301,7 +284,7 @@ export function createFastctxClient({
   }
 
   function startProcess() {
-    const spec = resolveFastctxBinary({ fastctxPath, env, homeDir, existsSync });
+    const spec = resolveFastctxBinary({ fastctxPath, env, existsSync });
     // Tool inputs are always resolved to absolute paths; run fastctx from tmpdir on Windows
     // so the long-lived child never holds a directory handle blocking worktree/temp removal.
     const childCwd = windows ? os.tmpdir() : cwd;
@@ -484,11 +467,20 @@ export function createFastctxClient({
       protocolVersion: MCP_PROTOCOL_VERSION,
       capabilities: {},
       clientInfo: { name: 't3-claude-vps', version: '2.0.0' },
-    }, discoveryTimeoutMs).then(result => {
+    }, discoveryTimeoutMs).then(async result => {
       serverInfo = result?.serverInfo ?? null;
       sendRaw({ jsonrpc: '2.0', method: 'notifications/initialized' });
+      const listed = await current.sendRequest('tools/list', {}, discoveryTimeoutMs);
+      const available = new Set((listed?.tools ?? []).map(tool => tool?.name));
+      current.toolNames = Object.fromEntries(Object.entries(UPSTREAM_TOOL_NAMES)
+        .map(([name, upstream]) => [name, upstream.find(candidate => available.has(candidate))]));
+      const missing = Object.keys(current.toolNames).filter(name => !current.toolNames[name]);
+      if (missing.length) {
+        throw failure(ErrorCode.UNAVAILABLE,
+          `fastctx ${serverInfo?.version ?? '(unknown version)'} at ${spec.resolvedPath} is missing required tools: ${missing.join(', ')}`);
+      }
       return current;
-    }, error => {
+    }).catch(error => {
       try { child.kill(); } catch { /* ignore */ }
       dropState(current, error);
       throw error;
@@ -515,7 +507,7 @@ export function createFastctxClient({
       throw invalid(`fastctx tool is disabled by bridge policy: ${name}`);
     }
     const current = await ensureReady();
-    return current.sendRequest('tools/call', { name, arguments: args }, callTimeoutMs, signal);
+    return current.sendRequest('tools/call', { name: current.toolNames[name], arguments: args }, callTimeoutMs, signal);
   }
 
   async function close() {
@@ -560,12 +552,7 @@ export async function probeFastctx(options = {}) {
   const resolved = resolveFastctxBinary(options);
   const client = createFastctxClient({ ...options, fastctxPath: resolved.resolvedPath });
   try {
-    const tools = await client.listTools();
-    const names = new Set(tools.map(t => t?.name).filter(Boolean));
-    const missing = [...ALLOWED_FASTCTX_TOOLS].filter(name => !names.has(name));
-    if (missing.length) {
-      throw failure(ErrorCode.UNAVAILABLE, `fastctx is missing required tools: ${missing.join(', ')}`);
-    }
+    await client.ensureReady();
     return {
       ok: true,
       path: resolved.resolvedPath,

@@ -7,10 +7,11 @@ import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { isDeepStrictEqual, parseArgs, promisify } from 'node:util';
 import { loadBridgeConfig } from '../core/config.mjs';
+import { bundledFastctxPath, probeFastctx } from '../core/fastctx.mjs';
 import { normalizeSshRoutes, remotePath, runSshInput, runSshOneShot } from '../core/ssh.mjs';
 import { isSshMuxEnabled, muxStatus } from '../core/ssh-mux.mjs';
 import { PROTOCOL_VERSION } from '../shared/wire.mjs';
-import { withOwnerLock } from '../core/atomic-file.mjs';
+import { replaceFile, withOwnerLock } from '../core/atomic-file.mjs';
 
 const exec = promisify(execFile);
 const sourceRoot = fileURLToPath(new URL('../../', import.meta.url));
@@ -19,6 +20,7 @@ const entry = 'src/t3/bridge.mjs';
 const executable = 'claude-vps.exe';
 const acpExecutable = 'claude-vps-acp.exe';
 const acpEntry = 'claude-vps-acp.mjs';
+const dependencyFiles = ['deps/package.json', 'deps/package-lock.json'];
 const acpFiles = [acpEntry, 'session-mirror.mjs', 'workspace-presenter.mjs', 'package.json', 'package-lock.json'];
 const releasePattern = /^v2-[0-9a-f-]{36}$/;
 const json = value => JSON.stringify(value, null, 2) + '\n';
@@ -360,7 +362,7 @@ export async function installLocal(options = {}) {
   const acpDir = path.join(staging, 'acp');
   try {
     const files = ['package.json', 'LICENSE', 'LICENSE-GPL-3.0', 'LICENSE-APACHE-2.0', 'NOTICE',
-      'src/shared/wire.mjs', 'src/shared/mux-streams.mjs'];
+      'src/shared/wire.mjs', 'src/shared/mux-streams.mjs', ...dependencyFiles];
     for (const directory of ['src/cli', 'src/core', 'src/t3']) {
       for (const file of await fs.readdir(path.join(repoRoot, directory), { withFileTypes: true })) {
         if (file.isFile() && (file.name.endsWith('.mjs') || (directory === 'src/core' && file.name.endsWith('.ps1')))) {
@@ -375,6 +377,7 @@ export async function installLocal(options = {}) {
       await fs.copyFile(path.join(repoRoot, file), destination);
     }
     await (options.buildLauncher ?? buildLauncher)(staging, { ...options, repoRoot });
+    await (options.installFastctx ?? installFastctx)(path.join(staging, 'deps'));
     if (options.withAcp) {
       await (options.installAcpDependencies ?? installAcpDependencies)(acpDir);
       const acpBinary = path.join(acpDir, acpExecutable);
@@ -384,7 +387,8 @@ export async function installLocal(options = {}) {
       const probe = await exec(acpBinary, ['--self-test'], { timeout: 30000, windowsHide: true });
       if (JSON.parse(probe.stdout).ok !== true) throw new Error('ACP launcher self-test failed');
     }
-    await fs.rename(staging, releaseDir);
+    // Antivirus can briefly hold the binaries that were just started.
+    await replaceFile(staging, releaseDir);
     const installed = { version, releaseDir, binaryPath: path.join(releaseDir, executable),
       ...(options.withAcp && { acpPath: path.join(releaseDir, 'acp', acpExecutable) }) };
     if (options.activate !== false) {
@@ -395,14 +399,22 @@ export async function installLocal(options = {}) {
   } finally { await fs.rm(staging, { recursive: true, force: true }); }
 }
 
-async function installAcpDependencies(acpDir) {
+async function installLocked(directory, flags = []) {
   const npm = process.env.npm_execpath ?? path.join(path.dirname(process.execPath), 'node_modules', 'npm', 'bin', 'npm-cli.js');
-  if (!await fs.access(npm).then(() => true, () => false)) throw new Error('npm is required for --with-acp');
-  // The optional SDK packages contain local Claude Code binaries. ACP launches the bridge shim.
-  await exec(process.execPath, [npm, 'ci', '--omit=dev', '--omit=optional', '--ignore-scripts', '--no-audit', '--no-fund'], {
-    cwd: acpDir, timeout: 180000, windowsHide: true,
+  if (!await fs.access(npm).then(() => true, () => false)) throw new Error('npm is required to install the locked dependencies');
+  await exec(process.execPath, [npm, 'ci', '--omit=dev', ...flags, '--ignore-scripts', '--no-audit', '--no-fund'], {
+    cwd: directory, timeout: 180000, windowsHide: true,
   });
 }
+
+async function installFastctx(directory) {
+  await installLocked(directory);
+  // The platform binary is an optional npm dependency, so npm succeeds even when it is absent.
+  await probeFastctx({ fastctxPath: bundledFastctxPath(directory) });
+}
+
+// The optional SDK packages contain local Claude Code binaries. ACP launches the bridge shim.
+const installAcpDependencies = acpDir => installLocked(acpDir, ['--omit=optional']);
 
 function healthCommand(config, relay) {
   return `${remotePath(config.remoteNode)} ${relay} --health --claude-bin ${remotePath(config.remoteClaude)}`;
@@ -522,12 +534,16 @@ export async function diagnoseBridge(options = {}) {
   });
   await check('fastctx', async () => {
     if (options.probeFastctx === false) return { status: 'skipped', detail: 'fastctx probe skipped.' };
-    const { probeFastctx } = await import('../core/fastctx.mjs');
+    // Check the copy that sessions use: the one inside the active release, or this source tree before installation.
+    const installed = parse(await readOptional(layout.active));
     const probed = await (options.probeFastctx ?? probeFastctx)({
       fastctxPath: config?.fastctxPath,
-      homeDir: path.dirname(layout.bridgeHome),
-    });
-    return { status: probed?.ok ? 'pass' : 'fail', detail: { path: probed?.path, version: probed?.serverInfo?.version ?? null } };
+      ...(managedBinary(installed?.binaryPath, layout)
+        && { bundledPath: bundledFastctxPath(path.join(path.dirname(installed.binaryPath), 'deps')) }),
+    }).catch(error => ({ ok: false, error: error.message }));
+    return probed?.ok
+      ? { detail: { path: probed.path, version: probed.serverInfo?.version ?? null } }
+      : { status: 'fail', detail: probed?.error ?? 'fastctx probe failed.' };
   });
   await check('windowsSsh', async () => {
     if (options.probeWindowsSsh === false || process.platform !== 'win32') {

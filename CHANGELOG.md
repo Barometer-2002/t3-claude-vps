@@ -2,6 +2,13 @@
 
 本 fork 的发行记录从 1.0.0 开始。当前安装和迁移见 [安装指南](docs/SETUP.md) 与 [迁移说明](docs/SETUP.md#5-从-1x-迁移)。上一版的源码、文档和安装命令见 [v1.2.1](https://github.com/Barometer-2002/t3-claude-vps/tree/v1.2.1)。
 
+## 1.3.0-alpha.3（未发布）
+
+- **fastctx 改为锁定版本随桥接安装。** 安装时按 `deps/package-lock.json` 把 0.2.3 装进版本目录并自检，不再查找全局安装。此前全局 fastctx 升到 0.2.6 后 `read` 改名为 `inspect_local_file`，桥接的读取随之失效。
+- 连接 fastctx 时核对所需工具，缺少时报出版本、路径和工具名；T3 / ACP 会话启动时即检查。用 `fastctxPath` 指定 0.2.6 也能读取，但它的 `glob` 不按 `.gitignore` 过滤，因此没有作为默认版本。
+- 安装需要 npm，不再需要预先全局安装 fastctx。
+- 查明本机隔离测试两项失败的原因，均来自测试环境：SSH 会话内 Win32 `ssh.exe` 接管道输入会卡住；后台进程读取目录联接（junction）返回 `UNKNOWN`。
+
 ## 1.3.0-alpha.2（预发布）
 
 只改文档和署名，程序代码与 alpha.1 相同；功能变化见下面的 alpha.1。

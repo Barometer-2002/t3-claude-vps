@@ -31,7 +31,8 @@ Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{ Comma
 
 | 现象 | 核对项 |
 | --- | --- |
-| Windows 检查找不到 `fastctx` 或 `sshd.exe` | 核对 `fastctxPath`、`opensshDir`、`pwshExecutable`，再重新运行 `diagnose`。 |
+| `fastctx` 检查失败 | 自带副本缺失时重新安装；在源码目录直接运行时先执行 `npm ci --prefix deps`。设置过 `fastctxPath` 或 `CLAUDE_VPS_FASTCTX` 时核对该路径；提示缺少工具说明版本不兼容。 |
+| Windows 检查找不到 `sshd.exe` | 核对 `opensshDir`、`pwshExecutable`，再重新运行 `diagnose`。 |
 | 非交互 SSH 找不到 Node.js 或 Claude Code | 用 `--remote-node`、`--remote-claude` 在配置中指定 VPS 上的绝对路径。 |
 | SSH 报主机密钥或认证错误 | 核对路由对应的 SSH 别名、VPS 指纹、凭据与免密连接。 |
 | 本机诊断通过，客户端仍打不开 | 核对客户端注册的启动器路径。ACP 升级后需更新宿主保存的路径，T3 Code 需重新加载 Provider。 |

@@ -13,6 +13,7 @@ const required = [
   'src/core/workspace.mjs', 'src/core/fastctx.mjs', 'src/core/bash-policy.mjs', 'src/core/windows-ssh.mjs', 'src/core/git-bash.mjs',
   'src/core/prepare-ssh.ps1', 'src/core/component-host.ps1', 'src/core/mcp.mjs', 'src/t3/bridge.mjs',
   'src/t3/adapter.mjs', 'src/cli/manage.mjs', 'src/launcher/launcher.cs',
+  'deps/package.json', 'deps/package-lock.json',
   'src/core/config.mjs', 'src/core/transcripts.mjs', 'src/core/socks-connect.mjs',
   'src/shared/mux-streams.mjs', 'src/remote/ssh-mux-server.mjs', 'src/remote/acp-session-mirror.mjs',
   'acp/claude-vps-acp.mjs', 'acp/session-mirror.mjs', 'acp/workspace-presenter.mjs',

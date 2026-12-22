@@ -10,7 +10,7 @@
 
 ## 本地检查
 
-开发先跑受影响模块的定向测试，改动收敛后运行全量本地测试。隔离测试放 `tests/` 或 `_checks/`，两者均在公开分发范围外。
+首次检出后运行 `npm ci --prefix deps` 安装锁定的 fastctx。开发先跑受影响模块的定向测试，改动收敛后运行全量本地测试。隔离测试放 `tests/` 或 `_checks/`，两者均在公开分发范围外。
 
 ```powershell
 node --test --test-name-pattern=workspace tests/workspace.test.mjs
@@ -26,6 +26,8 @@ node scripts/check-public.mjs
 node scripts/check-public.mjs --staged
 git diff --cached --check
 ```
+
+在 `device-pwsh` 等 SSH 会话里运行时，Win32 `ssh.exe` 接管道输入会卡住，`tests/terminal-ssh.test.mjs` 的 sshd 端到端用例因此超时；请在普通的本机终端里跑这一项。
 
 ## 发布前验收
 

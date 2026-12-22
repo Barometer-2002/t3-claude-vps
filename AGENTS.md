@@ -14,7 +14,7 @@
 - **依赖边界**：
   - `src/remote/relay.mjs` 保持**零 npm 依赖**，仅依赖 `node:*` 与同目录 `wire.mjs`（单/少文件原子部署到 VPS）。
   - `src/core/*` 不得反向导入 `src/t3/`、`src/cli/`、`src/remote/`。
-  - 禁止将外部大型二进制（如 `fastctx.exe`）提交进 git 仓库；通过路径解析与 `manage.mjs install`/`diagnose` 校验。
+  - 禁止将外部大型二进制（如 `fastctx.exe`）提交进 git 仓库；版本锁定在 `deps/`，由 `manage.mjs install` 装入版本目录并自检，不使用全局安装。升级时改锁定版本并跑全量测试。
   - 复用 `cc-desk-tunnel`（`Apache-2.0`）或其他开源代码时，必须保留上游版权、许可证说明与 `NOTICE`。
 
 ## 2. 信任模型与安全底线

@@ -150,7 +150,7 @@ claude-vps chat --forward 3000:3000   # 把端口带到 VPS
 **环境要求**
 
 - Linux VPS：已登录的 Claude Code 2.1.0+、Node.js 22+、Bash。
-- Windows：PowerShell 7、Node.js 22+、Win32-OpenSSH（含 `sshd.exe`）、FastCtx（`npm install -g fastctx`）、.NET Framework 4 编译器。`device-bash` 需 Git for Windows，ACP 另需 Node.js 24+ 与 npm。
+- Windows：PowerShell 7、Node.js 22+、Win32-OpenSSH（含 `sshd.exe`）、.NET Framework 4 编译器；Node.js 需带 npm。`device-bash` 需 Git for Windows，ACP 需 Node.js 24+。
 
 **安装**
 
@@ -186,7 +186,7 @@ ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes my-linux-host 'command -v n
 | --- | --- | --- |
 | [claude-vps-bridge](https://github.com/vv-get-ti/claude-vps-bridge) | 本项目的上游，fork 自 `0.14.1` | LGPL-3.0 |
 | [CC Desk Tunnel](https://github.com/sun168567/cc-desk-tunnel) | 回环 `sshd`、进程回收和终端别名布局的代码来源 | Apache-2.0 |
-| [fastctx](https://github.com/yc-duan/fastctx) | 读取与搜索引擎，工具说明文字也沿用自它 | Apache-2.0（部分版本可选 MIT） |
+| [fastctx](https://github.com/yc-duan/fastctx) | 读取与搜索引擎，锁定 0.2.3 随桥接安装，工具说明文字也沿用自它 | MIT 或 Apache-2.0 |
 | [claude-agent-acp](https://github.com/agentclientprotocol/claude-agent-acp) | ACP 入口底下的官方适配器 | Apache-2.0 |
 | [Win32-OpenSSH](https://github.com/PowerShell/Win32-OpenSSH) | 本机 `sshd.exe` | BSD 类 |
 | [PowerShell 7](https://github.com/PowerShell/PowerShell) · [Git for Windows](https://github.com/git-for-windows/git) | 终端的两种 shell | MIT · GPL-2.0 |

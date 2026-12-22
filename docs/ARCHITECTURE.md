@@ -18,7 +18,7 @@
 
 | 决定 | 换来什么 | 付出什么 |
 | --- | --- | --- |
-| 读、搜、Glob、图片、PDF 交给本机 `fastctx.exe` | 不再维护扫描、编码识别和媒体暂存代码 | 需另装 fastctx；超过 16 MiB 的单张图片不再自动压缩 |
+| 读、搜、Glob、图片、PDF 交给本机 `fastctx.exe` | 不再维护扫描、编码识别和媒体暂存代码 | 每个版本目录自带一份约 50 MB 的 fastctx；超过 16 MiB 的单张图片不再自动压缩 |
 | 命令用 Claude 原生 `Bash`，经 SSH 反向转发到本机回环 `sshd` | 模型使用熟悉的工具；取消、退出码、流式输出由 SSH 和 shell 处理 | 没有任务管理器：命令结束即回收子进程；终端内写文件不受写锁保护 |
 | 不再限制在项目根目录内 | 临时文件、跨仓库、下载目录可直接读写 | 文件工具的范围等于当前 Windows 用户权限，靠权限规则和审批收窄 |
 | 断线即结束会话，不做续传 | 没有请求账本和游标恢复 | 中断的写入或命令结果需要人工核对，再用 `--resume` 继续对话 |
@@ -152,7 +152,7 @@ flowchart LR
 | --- | --- |
 | [claude-vps-bridge](https://github.com/vv-get-ti/claude-vps-bridge) `0.14.1` | 上游，本仓库由它 fork，遵循 [LICENSE](../LICENSE)（`LGPL-3.0-only`） |
 | [CC Desk Tunnel](https://github.com/sun168567/cc-desk-tunnel) `479f0ee` | 改编代码：回环 `sshd.exe` 启动、Job Object 监管、Git Bash 查找和 `RemoteCommand` 别名布局（`Apache-2.0`，保留版权与 `NOTICE`） |
-| [fastctx](https://github.com/yc-duan/fastctx) | `read`、`grep`、`glob` 引擎，本机安装；工具说明文字改编自它 |
+| [fastctx](https://github.com/yc-duan/fastctx) `0.2.3` | `read`、`grep`、`glob` 引擎，按 `deps/` 的锁定版本安装；工具说明文字改编自它 |
 | [claude-agent-acp](https://github.com/agentclientprotocol/claude-agent-acp) `0.113.0` | ACP 入口底下的适配器，按锁定版本安装 |
 | Win32-OpenSSH、PowerShell 7、Git for Windows | 运行时调用的 `sshd` 与 shell |
 

@@ -388,8 +388,14 @@ async function runSession(options, config, io, sshOptions = {}) {
       });
     }
     const workspace = createWorkspaceTools({
-      project, fastctxPath: config.fastctxPath, homeDir: config.homeDir, writerRoot: config.stateDir,
+      project, fastctxPath: config.fastctxPath, writerRoot: config.stateDir,
     });
+    // Report an unusable file engine at startup rather than on the first read.
+    if (!probeOnly) {
+      workspace.ready().catch(error => {
+        if (!stopReason) stderr.write(`claude-vps: File tools are unavailable. ${error.message}\n`);
+      });
+    }
     router = createMcpRouter({
       workspace, externalServers: probeOnly ? {} : inputs.externalServers,
       allowedWorkspaceTools: config.allowedWorkspaceTools,

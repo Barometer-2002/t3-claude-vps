@@ -171,7 +171,6 @@ export async function runInteractiveSession(parsed, config, {
       project,
       fastctxPath: config.fastctxPath,
       env,
-      homeDir: config.homeDir,
       writerRoot: config.stateDir,
     })
     : undefined;

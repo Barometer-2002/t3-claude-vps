@@ -580,13 +580,12 @@ export function createWorkspaceTools({
   fastctxClient,
   fastctxPath,
   env = process.env,
-  homeDir,
   requireReadBeforeWrite = true,
   maxDiffBytes = MAX_DIFF_BYTES,
 } = {}) {
   const baseDir = project.cwd;
   const ownsClient = !fastctxClient;
-  const client = fastctxClient ?? createFastctxClient({ cwd: baseDir, fastctxPath, env, homeDir });
+  const client = fastctxClient ?? createFastctxClient({ cwd: baseDir, fastctxPath, env });
   const readTracker = createReadTracker({ baseDir });
 
   async function mutate(name, args, signal) {
@@ -721,6 +720,7 @@ export function createWorkspaceTools({
   return {
     tools: WORKSPACE_TOOL_DEFS,
     readTracker,
+    async ready() { await client.ensureReady?.(); },
     async execute(name, args = {}, { signal } = {}) {
       signal?.throwIfAborted();
       if (name === 'read' || name === 'grep' || name === 'glob') {

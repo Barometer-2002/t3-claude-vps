@@ -132,7 +132,8 @@ if (-not $hasConfig -or $configureArgs.Count -gt 1) {
 }
 Write-Host '检查 Windows 依赖与连接配置。'
 $preflight = Invoke-BridgeManager -Arguments @('diagnose') -AllowFailedChecks
-$preflightNames = @('workspace', 'configuration', 'fastctx', 'windowsSsh')
+# fastctx 由安装步骤按锁定版本下载并自检，安装前不检查。
+$preflightNames = @('workspace', 'configuration', 'windowsSsh')
 $requiredChecks = $preflight.checks | Select-Object -Property $preflightNames
 Show-BridgeChecks $requiredChecks
 foreach ($checkName in $preflightNames) {

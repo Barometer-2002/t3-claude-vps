@@ -6,6 +6,7 @@ node-path
 mcp-config.private.json*
 adapter-selection.json
 acp/node_modules/
+deps/node_modules/
 run/
 transactions/
 backup*/

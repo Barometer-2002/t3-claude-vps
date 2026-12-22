@@ -4,7 +4,7 @@
 
 ## 1. 准备两端
 
-Windows 需要 Node.js 22+、PowerShell 7、Win32-OpenSSH（含 `ssh.exe`、`sshd.exe` 和 `ssh-keygen.exe`）、`fastctx.exe` 及 .NET Framework 4 的编译器 `csc.exe`。可通过 `npm install -g fastctx` 安装 fastctx，也可在配置中指定现有二进制的路径。需要 `device-bash` 时安装 Git for Windows。安装 ACP 包装器需要 Windows Node.js 24+ 和 npm。
+Windows 需要 Node.js 22+、PowerShell 7、Win32-OpenSSH（含 `ssh.exe`、`sshd.exe` 和 `ssh-keygen.exe`）及 .NET Framework 4 的编译器 `csc.exe`。Node.js 需带 npm：安装时按 `deps/package-lock.json` 从 npm 下载锁定版本的 fastctx，放进对应的版本目录，不使用也不影响全局安装的 fastctx。需要 `device-bash` 时安装 Git for Windows。安装 ACP 包装器需要 Windows Node.js 24+。
 
 VPS 需要普通用户的可写主目录、Bash、Node.js 22+ 和已登录的 Claude Code 2.1.0+。在 VPS 上安装和登录 Claude Code。使用 T3 Code 时，先启动一次客户端以生成用户设置目录。[Claude Code 安装](https://code.claude.com/docs/en/setup) · [账号认证](https://code.claude.com/docs/en/authentication)
 
