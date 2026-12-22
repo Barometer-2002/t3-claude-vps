@@ -4,7 +4,7 @@
 <h1 align="center">T3 Claude VPS</h1>
 <p align="center"><strong>Claude 在你的 VPS 上思考，在你的 Windows 电脑上干活。</strong></p>
 <p align="center">
-  <a href="https://github.com/Barometer-2002/t3-claude-vps/blob/main/CHANGELOG.md"><img src="https://img.shields.io/badge/version-1.3.0--alpha.3-D97757?style=flat" alt="Version 1.3.0-alpha.3"></a>
+  <a href="https://github.com/Barometer-2002/t3-claude-vps/blob/main/CHANGELOG.md"><img src="https://img.shields.io/badge/version-1.3.0-D97757?style=flat" alt="Version 1.3.0"></a>
   <a href="https://github.com/Barometer-2002/t3-claude-vps/actions/workflows/checks.yml"><img src="https://img.shields.io/github/actions/workflow/status/Barometer-2002/t3-claude-vps/checks.yml?branch=main&amp;style=flat&amp;label=main%20build" alt="Build (main)"></a>
   <a href="https://github.com/Barometer-2002/t3-claude-vps/blob/main/LICENSE"><img src="https://img.shields.io/github/license/Barometer-2002/t3-claude-vps?style=flat" alt="License"></a>
   <a href="https://github.com/Barometer-2002/t3-claude-vps/stargazers"><img src="https://img.shields.io/github/stars/Barometer-2002/t3-claude-vps?style=flat" alt="Stars"></a>
@@ -139,7 +139,8 @@ claude-vps chat --forward 3000:3000   # 把端口带到 VPS
 
 ## 使用前要知道
 
-- 当前是 **1.3.0-alpha.3 预发布版**。T3 Code 入口的读、搜、改和终端已用真实会话验证，原生终端和 ACP 入口尚未验收。要稳定请用 [v1.2.1](https://github.com/Barometer-2002/t3-claude-vps/releases/tag/v1.2.1)。
+- T3 Code 入口的读、搜、改和终端已用真实会话验证。**原生终端和 ACP 入口尚未做真实验收**，首次使用请先拿测试文件试一遍。
+- 从 1.x 升级前，先看 [升级前必读](CHANGELOG.md#升级前必读)：文件访问范围、断线处理和后台任务都有变化。
 - 只支持 Windows + Linux VPS，且 VPS 应由你**独占**。信任边界见 [安全说明](SECURITY.md)。
 - 文件工具**不限制在项目目录内**，范围等于当前 Windows 用户权限，需要收窄请配权限规则。
 - 默认不允许模型在 VPS 上执行命令或传文件。
