@@ -18,11 +18,11 @@ T3 Claude VPS 采用 [LGPL-3.0-only](LICENSE)，随附该许可引用的 [GPL v3
 
 | 程序 | 用途 | 许可 |
 | --- | --- | --- |
-| [fastctx](https://github.com/yc-duan/fastctx) | 本机读取、搜索、Glob（`fastctx serve`）；`manage install` 时按 [`deps/package-lock.json`](deps/package-lock.json) 从 npm 安装 0.2.3 | MIT OR Apache-2.0 |
+| [fastctx](https://github.com/yc-duan/fastctx) 0.2.3 | 本机读取、搜索、Glob；`manage install` 时按 [`deps/package-lock.json`](deps/package-lock.json) 从 npm 安装 | MIT OR Apache-2.0 |
 | Win32-OpenSSH | 本机回环 `sshd.exe`，承载 `device-*` 终端 | BSD 类许可 |
 | PowerShell 7 | `device-pwsh` 终端的 shell | MIT |
 | Git for Windows | `device-bash` 终端的 shell | GPL-2.0 及各组件许可 |
 | Claude Code | VPS 上的官方客户端 | Anthropic 的服务条款 |
 | `@agentclientprotocol/claude-agent-acp` 0.113.0 及其传递依赖 | 可选 ACP 包装器；`manage install --with-acp` 时按 [`acp/package-lock.json`](acp/package-lock.json) 从 npm 安装 | Apache-2.0；传递依赖见各包随附的许可文件 |
 
-仓库根目录的 `package.json` 没有任何 npm 运行时依赖。ACP 依赖只在启用 `--with-acp` 时安装，安装后需保留各包随附的许可文本。Claude Code 和 T3 Code 由各自权利方提供，仓库源码包内只有桥接实现、构建脚本及相关资料。
+仓库根目录的 `package.json` 没有 npm 运行时依赖。fastctx 随每次安装下载，ACP 依赖只在启用 `--with-acp` 时下载，安装后需保留各包随附的许可文本。Claude Code 和 T3 Code 由各自权利方提供，仓库源码包内只有桥接实现、构建脚本及相关资料。

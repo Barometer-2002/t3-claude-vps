@@ -12,13 +12,13 @@
 
 切分点选在 Claude Code 自身的交互接口（`stream-json`、MCP、审批控制请求、Hooks），不在模型 API 上做反向代理：与 Anthropic 通信的只有 VPS 上的官方进程，Windows 不需要登录 Claude。
 
-另一条原则是复用：能直接用的开源实现就不重写，自研部分只做衔接。
+另一条原则是复用：能直接用的开源实现就不重写，自研部分只做衔接。从 npm 复用的程序都锁定版本，装进桥接自己的版本目录，不受全局安装和上游升级影响。
 
 1.2.1 在两端用 Python 和 Node 自己实现读、搜、媒体处理、命令任务和断线续传。1.3 改为能复用就复用，两端只用 Node，各项能力只保留一个实现。
 
 | 决定 | 换来什么 | 付出什么 |
 | --- | --- | --- |
-| 读、搜、Glob、图片、PDF 交给本机 `fastctx.exe` | 不再维护扫描、编码识别和媒体暂存代码 | 每个版本目录自带一份约 50 MB 的 fastctx；超过 16 MiB 的单张图片不再自动压缩 |
+| 读、搜、Glob、图片、PDF 交给锁定版本的 fastctx | 不再维护扫描、编码识别和媒体暂存代码 | 每个版本目录多占约 50 MB，新版要主动适配；超过 16 MiB 的单张图片不再自动压缩 |
 | 命令用 Claude 原生 `Bash`，经 SSH 反向转发到本机回环 `sshd` | 模型使用熟悉的工具；取消、退出码、流式输出由 SSH 和 shell 处理 | 没有任务管理器：命令结束即回收子进程；终端内写文件不受写锁保护 |
 | 不再限制在项目根目录内 | 临时文件、跨仓库、下载目录可直接读写 | 文件工具的范围等于当前 Windows 用户权限，靠权限规则和审批收窄 |
 | 断线即结束会话，不做续传 | 没有请求账本和游标恢复 | 中断的写入或命令结果需要人工核对，再用 `--resume` 继续对话 |
@@ -68,7 +68,7 @@ flowchart LR
 1. **读取本机状态**：生成项目身份（`machine-id` + 规范化路径的哈希），快照 `CLAUDE.md`、规则、Skills、Commands、Agents、权限和 MCP 配置。
 2. **启动终端**：普通用户权限起一个只监听 `127.0.0.1` 的 `sshd.exe`，生成一次性 Ed25519 密钥。
 3. **连接 VPS**：按 `sshRoutes` 顺序选路，附加 `-R` 隧道。启动前检查转发端口只监听回环地址，查不了就拒绝启动。启用 mux 时隧道走同一路由上的独立 SSH 连接。
-4. **握手**：中继检查 Claude Code ≥ 2.1.0，回报版本与能力。
+4. **握手**：中继检查 Claude Code ≥ 2.1.0，回报版本与能力。随后本机在后台连接 fastctx 并核对所需工具，不可用时直接报错，不等到第一次读取。
 5. **启动 Claude**：Windows 发 `start` 帧（项目身份、CLI 参数、权限、MCP 名称、提示词、终端密钥）。中继在 `~/claude-vps-workspaces/` 下准备项目目录，建 0700 的会话目录写入 `ssh_config`、私钥、`settings.json`（关闭自动记忆）和提示词，然后启动 `claude`。
 6. **转发回合**：双向转发 `stream-json`。适配器在中间处理审批、Hooks、MCP 请求和工具卡片。
 7. **退出**：任一端结束即收尾，删除 VPS 会话目录，关闭本机 `sshd` 和 MCP 子进程。残留目录超过 24 小时且属主进程已退出时回收。
@@ -133,7 +133,7 @@ flowchart LR
 | 策略与环境 | `src/core/permissions.mjs`、`project.mjs`、`context.mjs`、`hooks.mjs`、`transcripts.mjs` | 权限、规则快照与注入、Hooks、转录 |
 | MCP | `src/core/mcp.mjs`、`mcp-http.mjs` | 本机代理、去重、`chat` 的 HTTP 桥 |
 | 传输 | `src/core/ssh.mjs`、`ssh-mux.mjs`、`socks-connect.mjs`、`src/shared/`、`src/remote/` | 选路、复用、帧协议、中继 |
-| 入口与安装 | `acp/`、`src/cli/`、`src/launcher/`、`src/core/config.mjs` | ACP、`chat`、安装回滚诊断、启动器 |
+| 入口与安装 | `acp/`、`deps/`、`src/cli/`、`src/launcher/`、`src/core/config.mjs` | ACP、锁定的 fastctx、`chat`、安装回滚诊断、启动器 |
 
 依赖方向：`src/core/` 不反向导入 `src/t3/`、`src/cli/`、`src/remote/`；`src/remote/relay.mjs` 只依赖 Node 内置模块和 `wire.mjs`，部署时单独复制到 VPS。
 
@@ -152,8 +152,8 @@ flowchart LR
 | --- | --- |
 | [claude-vps-bridge](https://github.com/vv-get-ti/claude-vps-bridge) `0.14.1` | 上游，本仓库由它 fork，遵循 [LICENSE](../LICENSE)（`LGPL-3.0-only`） |
 | [CC Desk Tunnel](https://github.com/sun168567/cc-desk-tunnel) `479f0ee` | 改编代码：回环 `sshd.exe` 启动、Job Object 监管、Git Bash 查找和 `RemoteCommand` 别名布局（`Apache-2.0`，保留版权与 `NOTICE`） |
-| [fastctx](https://github.com/yc-duan/fastctx) `0.2.3` | `read`、`grep`、`glob` 引擎，按 `deps/` 的锁定版本安装；工具说明文字改编自它 |
-| [claude-agent-acp](https://github.com/agentclientprotocol/claude-agent-acp) `0.113.0` | ACP 入口底下的适配器，按锁定版本安装 |
+| [fastctx](https://github.com/yc-duan/fastctx) `0.2.3` | `read`、`grep`、`glob` 引擎，按 `deps/` 的 lockfile 安装；工具说明文字改编自它 |
+| [claude-agent-acp](https://github.com/agentclientprotocol/claude-agent-acp) `0.113.0` | ACP 入口底下的适配器，按 `acp/` 的 lockfile 安装 |
 | Win32-OpenSSH、PowerShell 7、Git for Windows | 运行时调用的 `sshd` 与 shell |
 
 除改编代码外，这些程序都不进仓库。许可明细见 [THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md)。

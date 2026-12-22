@@ -4,9 +4,14 @@
 
 ## 1. 准备两端
 
-Windows 需要 Node.js 22+、PowerShell 7、Win32-OpenSSH（含 `ssh.exe`、`sshd.exe` 和 `ssh-keygen.exe`）及 .NET Framework 4 的编译器 `csc.exe`。Node.js 需带 npm：安装时按 `deps/package-lock.json` 从 npm 下载锁定版本的 fastctx，放进对应的版本目录，不使用也不影响全局安装的 fastctx。需要 `device-bash` 时安装 Git for Windows。安装 ACP 包装器需要 Windows Node.js 24+。
+| | 必需 | 按需 |
+| --- | --- | --- |
+| **Windows** | PowerShell 7；Node.js 22+（含 npm）；Win32-OpenSSH（`ssh.exe`、`sshd.exe`、`ssh-keygen.exe`）；.NET Framework 4 编译器 `csc.exe` | `device-bash`：Git for Windows；ACP：Node.js 24+ |
+| **Linux VPS** | 普通用户的可写主目录；Bash；Node.js 22+；已登录的 Claude Code 2.1.0+ | |
 
-VPS 需要普通用户的可写主目录、Bash、Node.js 22+ 和已登录的 Claude Code 2.1.0+。在 VPS 上安装和登录 Claude Code。使用 T3 Code 时，先启动一次客户端以生成用户设置目录。[Claude Code 安装](https://code.claude.com/docs/en/setup) · [账号认证](https://code.claude.com/docs/en/authentication)
+- 读取和搜索用的 fastctx 不需要自己装。安装器按 `deps/package-lock.json` 从 npm 下载锁定版本，放进桥接自己的版本目录，与全局安装的 fastctx 互不影响。
+- Claude Code 在 VPS 上安装和登录。[安装](https://code.claude.com/docs/en/setup) · [账号认证](https://code.claude.com/docs/en/authentication)
+- 使用 T3 Code 时，先启动一次客户端以生成用户设置目录。
 
 ## 2. 验证 SSH
 
@@ -30,7 +35,7 @@ ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes my-linux-host 'command -v n
 
 ## 3. 配置、安装与验收
 
-在完整的源码目录里双击 `install.cmd`。安装引导会选择接入方式、读取或配置 SSH 连接、检查本机依赖、部署中继、安装启动器并运行在线诊断。若 Windows 因下载来源限制运行，先核对下载文件的 SHA-256，再在 ZIP 的属性中解除锁定并重新解压。
+在完整的源码目录里双击 `install.cmd`。安装引导依次选择接入方式、读取或配置 SSH 连接、检查本机依赖、安装启动器和 fastctx、部署中继，最后运行在线诊断。若 Windows 因下载来源限制运行，先核对下载文件的 SHA-256，再在 ZIP 的属性中解除锁定并重新解压。
 
 也可以在该目录的 PowerShell 7 中运行以下命令。
 
@@ -80,7 +85,7 @@ node .\src\cli\manage.mjs diagnose
 
 ### 读取图片、PDF 与二进制
 
-文本、多文件批量读、图片、PDF 与二进制十六进制统一通过 `mcp__windows-workspace__read`（底层由本机 `fastctx.exe serve` 执行）读取。T3 Code 粘贴或拖入的本地图片和 PDF，按其本机绝对路径直接读取，使用当前 Windows 用户权限与本地权限规则。
+文本、多文件批量读、图片、PDF 与二进制十六进制统一通过 `mcp__windows-workspace__read` 读取，底层是随桥接安装的 fastctx。T3 Code 粘贴或拖入的本地图片和 PDF，按其本机绝对路径直接读取，使用当前 Windows 用户权限与本地权限规则。
 
 | 文件类型 | 读取方式与限制 |
 | --- | --- |
@@ -107,7 +112,7 @@ node .\src\cli\manage.mjs diagnose
 | 能力 | 1.2.1 | 1.3 |
 | --- | --- | --- |
 | 安装与诊断 | 旧版安装器、插件及共享 Shim | Windows / VPS 分别部署到各自的 `.claude-vps/v2`，统一使用 `src/cli/manage.mjs`。 |
-| Windows 文件 | 旧工作区运行时负责读、搜、媒体与写入 | `read / grep / glob` 由本机私有 `fastctx.exe serve` 提供。`edit / write` 由 Windows 工作区执行层管理权限、写锁、覆写保护与 Diff。 |
+| Windows 文件 | 旧工作区运行时负责读、搜、媒体与写入 | `read / grep / glob` 由随桥接安装的 fastctx 提供。`edit / write` 由 Windows 工作区执行层管理权限、写锁、覆写保护与 Diff。 |
 | Windows 命令 | 工作区 `run / job`，由旧后台执行器管理 | 原生 `Bash` 经 SSH 反向转发到 Windows 回环 `sshd.exe`，调用 `device-pwsh / device-bash`。终端进程生命周期由该会话管理。 |
 | 客户端 | T3 原生、ACP、CodexHost 插件 | T3 原生、ACP、`chat`。CodexHost 插件继续安装 1.2.1。 |
 

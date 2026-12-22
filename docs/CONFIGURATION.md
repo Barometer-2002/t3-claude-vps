@@ -24,7 +24,7 @@
 | 字段 | 说明 |
 | --- | --- |
 | `remoteNode` / `remoteClaude` | VPS 上非交互 Shell 可调用的 `node` / `claude` 绝对路径。 |
-| `fastctxPath` | Windows 本机 `fastctx.exe` 绝对路径，也可用环境变量 `CLAUDE_VPS_FASTCTX` 指定。默认使用版本目录里自带的锁定版本，不查找全局安装。改用 0.2.6 时，`glob` 不再按 `.gitignore` 过滤。 |
+| `fastctxPath` | 改用指定的 `fastctx.exe`（绝对路径），也可用环境变量 `CLAUDE_VPS_FASTCTX`。一般不用设，默认是随桥接安装的锁定版本。0.2.6 可以使用，但它的 `glob` 不按 `.gitignore` 过滤。 |
 | `opensshDir` | 包含 `sshd.exe`、`ssh-keygen.exe`（及可选 `sftp-server.exe`）的目录（默认优先 `C:\Program Files\OpenSSH`，次选 `C:\Windows\System32\OpenSSH`）。 |
 | `pwshExecutable` | PowerShell 7（`pwsh.exe`）路径。 |
 | `enableTerminal` | 布尔值，默认启用；设为 `false` 时不启动本机回环 `sshd.exe`。 |
