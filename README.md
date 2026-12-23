@@ -18,6 +18,8 @@
   <a href="#文档">文档</a>
 </p>
 
+https://github.com/user-attachments/assets/e4263c74-6b3e-45ff-a498-4313700e6ab2
+
 ---
 
 对本机的 T3 Code 或 ACP 客户端来说，它就是一个 Claude Code。实际上 harness 被拆开了：**思考和决策交给 VPS 上的官方 Claude Code，工具在你的 Windows 电脑上执行，配置也读你本机的那一套。**
